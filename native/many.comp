@@ -1,0 +1,114 @@
+#version 450
+#define RECENT
+layout(local_size_x=64) in;
+layout(std430, binding=2) coherent buffer Meta { uint s[]; };
+layout(std430, binding=3) readonly buffer IDs { uint id[]; };
+
+shared uint age[192], assigned[256], request[64], pending[2];
+shared uint fillExpert[64], nfill, step;
+#ifdef RECENT
+shared uint priority[192], heat[256];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint end = s[35], first = s[36], count = 8u*s[38];
+    uint off = (lane/8u)*STRIDE+lane%8u;
+    uint e = 0, slot = 0;
+    if (lane < count) {
+        e = id[off];
+        slot = s[65+e];
+        request[lane] = e;
+    }
+    if (lane == 0) {
+        step = ++s[32];
+        s[37] += count;
+        s[24] = s[27] = 420;
+        s[26] = 2;
+        s[29] = 1;
+    }
+    for (uint j=lane+1; j<=end; j+=64) age[j] = s[512+j];
+    for (uint j=lane; j<256; j+=64) {
+        assigned[j] = 0;
+#ifdef RECENT
+        heat[j] = 255u*s[3072+j]/256u;
+#endif
+    }
+    if (lane < 2) pending[lane] = 0;
+    memoryBarrierBuffer();
+    barrier();
+
+    if (lane < count) {
+        if (slot != 0) atomicExchange(age[slot], step);
+        else atomicOr(pending[lane/32], 1u << (lane%32));
+#ifdef RECENT
+        atomicOr(heat[e], 0x80000000u);
+#endif
+    }
+    barrier();
+
+#ifdef RECENT
+    // Count each expert once per batch. Repeated rows must not lock a bank.
+    for (uint j=lane; j<256; j+=64)
+        s[3072+j] = (heat[j] & 0x7fffffffu) + (heat[j] >> 31)*512u;
+    for (uint j=lane+1; j<=end; j+=64)
+        priority[j] = age[j]*64u + (heat[s[320+j]-1u] & 0x7fffffffu);
+    barrier();
+#endif
+    // Visit only absent IDs, preserving the original row and cursor order.
+    if (lane == 0) {
+        uint cur = s[34], cap = end+1-first, misses = 0;
+        for (uint word=0; word<2; ++word) {
+            uint bits = pending[word];
+            while (bits != 0) {
+                uint key = request[word*32 + uint(findLSB(bits))];
+                bits &= bits-1;
+                if (assigned[key] != 0) continue;
+#ifdef RECENT
+                uint oldest = 0xffffffffu, victim = 0;
+                for (uint j=0; j<cap && (j<32 || victim==0); ++j) {
+#else
+                uint oldest = step, victim = 0;
+                for (uint j=0; j<cap && (j<16 || oldest==step); ++j) {
+#endif
+                    uint k = cur+j;
+                    if (k>=cap) k-=cap;
+                    uint candidate = first+k;
+#ifdef RECENT
+                    if (age[candidate] != step && priority[candidate] < oldest) {
+                        oldest = priority[candidate];
+#else
+                    if (age[candidate] < oldest) {
+                        oldest = age[candidate];
+#endif
+                        victim = candidate;
+                    }
+                }
+                age[victim] = step;
+                assigned[key] = victim;
+                cur = victim-first+1;
+                if (cur==cap) cur=0;
+                fillExpert[misses++] = key;
+            }
+        }
+        nfill = misses;
+        if (misses != 0) s[512] = step;
+        s[25] = s[28] = misses;
+        s[34] = cur;
+        s[33] += misses;
+    }
+    barrier();
+
+    // Each victim has one owner and cannot be an expert from this batch.
+    if (lane < nfill) {
+        uint key = fillExpert[lane], dst = assigned[key];
+        s[64+s[320+dst]] = 0;
+        s[320+dst] = key+1;
+        s[65+key] = dst;
+        s[2816+lane] = key;
+        s[704+lane] = dst-1;
+    }
+    for (uint j=lane+1; j<=end; j+=64)
+        if (age[j] == step) s[512+j] = step;
+    if (lane < count) s[768+off] = (slot != 0 ? slot : assigned[e])-1;
+}

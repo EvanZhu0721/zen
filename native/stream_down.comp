@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Host { uvec4 src[]; };
+layout(std430,binding=1) writeonly buffer Slots { uvec4 dst[]; };
+layout(std430,binding=2) readonly buffer Meta { uint s[]; };
+
+void main() {
+    const uint vectors = 53760u;
+    uint step = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint m = 0; m < s[25]; ++m) {
+        uint a = (512u + s[2816u+m]) * vectors;
+        uint b = (2u*s[35] + s[704u+m]) * vectors;
+        for (uint i = gl_GlobalInvocationID.x; i < vectors; i += 2u*step) {
+            uvec4 x = src[a+i], y = src[a+i+step];
+            dst[b+i] = x;
+            dst[b+i+step] = y;
+        }
+    }
+}

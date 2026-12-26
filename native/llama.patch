@@ -1,0 +1,632 @@
+--- a/llama-context.cpp
++++ b/llama-context.cpp
+@@ -1,4 +1,6 @@
+ #include "llama-context.h"
++bool pi_alloc(ggml_backend_sched_t, ggml_cgraph *);
++bool pi_reserve(ggml_backend_sched_t, ggml_cgraph *);
+ 
+ #include "ggml.h"
+ #include "llama-arch.h"
+@@ -1839,6 +1841,41 @@
+     return res;
+ }
+ 
++
++extern int draft_width;
++void pi_swap_exec(ggml_backend_sched_t, int);
++void pi_free_exec();
++size_t pi_workspace(ggml_backend_sched_t);
++struct PiDraftSlot {
++    llm_graph_result_ptr result;
++    llm_graph_result * active = nullptr;
++    size_t bytes = 0;
++};
++static PiDraftSlot pi_slots[9];
++void pi_free_slots() {
++    pi_free_exec();
++    for (auto & slot : pi_slots) slot = {};
++}
++struct PiDraftUse {
++    int index;
++    ggml_backend_sched_t sched;
++    llm_graph_result_ptr & result;
++    llm_graph_result * & active;
++
++    void exchange() {
++        pi_swap_exec(sched, index);
++        std::swap(pi_slots[index].result, result);
++        std::swap(pi_slots[index].active, active);
++    }
++    ~PiDraftUse() {
++        if (index < 0) return;
++        exchange();
++        auto & slot = pi_slots[index];
++        const auto bytes = pi_workspace(sched);
++        if (slot.bytes != bytes) active = nullptr;
++        slot.bytes = bytes;
++    }
++};
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+@@ -1853,6 +1890,11 @@
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
++    extern bool placement_changed;
++    if (placement_changed) {
++        gf_res_prev_active = nullptr;
++        placement_changed = false;
++    }
+     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+@@ -1876,7 +1918,7 @@
+             return nullptr;
+         }
+ 
+-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
++        if (!pi_alloc(sched.get(), gf)) {
+             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+             ret = GGML_STATUS_ALLOC_FAILED;
+             return nullptr;
+@@ -2417,7 +2459,25 @@
+ 
+         ggml_status status;
+ 
++
++        // Reuse only after the usual can_reuse checks and fresh input writes.
++        // Each backend uses one monotonically growing scratch buffer in Pi.
++        PiDraftUse use{-1, sched.get(), gf_res_prev[1], gf_res_prev_active};
++        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_outputs == 1 &&
++                draft_width >= 1 && draft_width <= 9 && draft_width == int(ubatch.n_tokens) &&
++                ggml_backend_sched_get_n_copies(sched.get()) == 1) {
++            use.index = draft_width - 1;
++            use.exchange();
++            auto & slot = pi_slots[use.index];
++            const auto bytes = pi_workspace(sched.get());
++            if (slot.bytes != bytes) gf_res_prev_active = nullptr;
++            slot.bytes = bytes;
++            if (!gf_res_prev[1]) gf_res_prev[1] = std::make_unique<llm_graph_result>(1024);
++        }
++        extern bool pi_prompt_tail;
++        if (pi_prompt_tail) gf_res_prev_active = nullptr;
+         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++        if (pi_prompt_tail) gf_res_prev_active = nullptr;
+ 
+         if (!res) {
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+@@ -3113,7 +3173,7 @@
+         } else {
+             ggml_backend_sched_split_graph(sched.get(), gf);
+         }
+-    } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
++    } else if (!pi_reserve(sched.get(), gf)) {
+         GGML_ASSERT(!sizes);
+         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+         return nullptr;
+@@ -5253,3 +5313,13 @@
+ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
+     return ctx->get_cparams().ctx_other;
+ }
++
++void reserve_nextn(llama_context * ctx) {
++    ctx->sched_reserve();
++}
++ggml_backend_sched_t compute_sched(llama_context * ctx) {
++    return ctx->get_sched();
++}
++bool reserve_compute(llama_context * ctx, uint32_t tokens) {
++    return llama_graph_reserve(ctx, tokens, 1, tokens <= 9 ? tokens : 1) != nullptr;
++}
+--- a/llama-memory-recurrent.cpp
++++ b/llama-memory-recurrent.cpp
+@@ -55,7 +55,7 @@
+         if (it == ctx_map.end()) {
+             ggml_init_params params = {
+                 // r and s per layer, plus the separate PLE conv row where the model has one
+-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 6u : 5u)*n_layer*ggml_tensor_overhead()),
++                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 7u : 6u)*n_layer*ggml_tensor_overhead()),
+                 /*.mem_buffer =*/ NULL,
+                 /*.no_alloc   =*/ true,
+             };
+@@ -112,7 +112,15 @@
+ 
+         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
+         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
+-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
++        ggml_tensor * s;
++        if (this->rs_replay && n_pend == 4 && n_rows == 1 && type_s == GGML_TYPE_F32) {
++            const int64_t prefix = 4 * hparams.ssm_d_inner;
++            auto storage = ggml_new_tensor_1d(ctx, type_s, prefix + hparams.n_embd_s());
++            const auto bytes = ggml_row_size(type_s, hparams.n_embd_s());
++            s = ggml_view_2d(ctx, storage, hparams.n_embd_s(), 1, bytes, ggml_row_size(type_s, prefix));
++        } else {
++            s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
++        }
+         ggml_format_name(r, "cache_r_l%d", i);
+         ggml_format_name(s, "cache_s_l%d", i);
+         r_l[i] = r;
+--- a/qwen4exp.cpp
++++ b/qwen4exp.cpp
+@@ -1,3 +1,4 @@
++#include "placement.hpp"
+ #include "models.h"
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+@@ -307,8 +308,8 @@
+         }
+ 
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
++        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags | (q6_layout::cached(il) ? TENSOR_READ_LAZY : 0));
++        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags | (q6_layout::cached(il) ? TENSOR_READ_LAZY : 0));
+ 
+         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
+@@ -373,7 +374,11 @@
+ 
+     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
+     // the converter folded each gamma to (1 + w)
+-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
++    extern ggml_tensor *quarter_gamma(ggml_tensor *);
++    auto scaled = hc == 4 && il >= 13 && cparams.fused_dsv4_hc_pre && w_down_inject
++        ? quarter_gamma(w_norm) : nullptr;
++    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps),
++                                scaled ? scaled : w_norm);
+     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+     cb(xn, "hc_norm", il);
+ 
+@@ -384,7 +389,7 @@
+         const int64_t n_lo = w_down_inject->ne[1] - hc;
+         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+         // scale the combined rows before the split; both lo and inject use 1/hc
+-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
++        if (!scaled) lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+         cb(inject, "hc_inject", il);
+@@ -400,7 +405,7 @@
+         // sigmoid gate and mean over the streams in one op
+         mixed = ggml_dsv4_hc_pre_gated(ctx0,
+                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
+-                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
++                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), scaled ? 1.0f : 1.0f / (float) hc);
+         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+     } else {
+         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
+@@ -583,9 +588,7 @@
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
+-    cb(cur, "result_output", -1);
+-    res->t_logits = cur;
++
+ }
+ 
+ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -620,9 +623,17 @@
+     }
+     cb(tok_embd, "mtp_tok_embd", il);
+ 
++    extern ggml_tensor * pi_mtp_state;
+     ggml_tensor * h = inp->h;
+-
+-    res->add_input(std::move(inp));
++    if (n_tokens == 1 && ubatch.token && !ubatch.embd_state) {
++        // next_draft passes only a token. Anchors always supply verified states.
++        auto token = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp());
++        token->tokens = inp->tokens;
++        res->add_input(std::move(token));
++        h = pi_mtp_state;
++    } else {
++        res->add_input(std::move(inp));
++    }
+ 
+     auto * inp_hyb = build_inp_mem_hybrid();
+     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
+@@ -638,7 +649,8 @@
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    const bool crop_ffn = n_tokens > 1 && n_outputs == 1 && cparams.embeddings_nextn_masked;
++    ggml_tensor * inp_out_ids = (crop_ffn || n_tokens == 1) ? nullptr : build_inp_out_ids();
+ 
+     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+@@ -656,20 +668,66 @@
+ 
+     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+     ggml_tensor * cur    = attn_mix.cur;
+-    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
++    extern bool pi_prompt_tail;
++    if ((n_tokens == 256 || pi_prompt_tail) && !layer.wqkv && !cparams.training) {
++        const auto d = hparams.n_embd_head_v();
++        GGML_ASSERT(d == hparams.n_embd_head_k());
++        bool sparse = false;
++        if (inp_kpool && hparams.dsv4_compress_ratios[il] > 0) {
++            ggml_tensor * rows = nullptr;
++            sparse = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &rows, il) != nullptr;
++        }
++        auto * k = build_lora_mm(layer.wk, cur);
++        if (layer.wk_b) k = ggml_add(ctx0, k, layer.wk_b);
++        auto * v = build_lora_mm(layer.wv, cur);
++        if (layer.wv_b) v = ggml_add(ctx0, v, layer.wv_b);
++        cb(k, "Kcur", il);
++        cb(v, "Vcur", il);
++        k = ggml_reshape_3d(ctx0, k, d, n_head_kv, n_tokens);
++        k = build_norm(k, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
++        cb(k, "Kcur_normed", il);
++        v = ggml_reshape_3d(ctx0, v, d, n_head_kv, n_tokens);
++        k = build_rope(k, inp_pos, il);
++        cb(k, "Kcur", il);
++        cb(v, "Vcur", il);
++        auto * a = inp_hyb->get_attn();
++        if (a->self_k_rot[il]) k = llama_mul_mat_hadamard(ctx0, k, a->self_k_rot[il]);
++        if (a->self_v_rot[il]) v = llama_mul_mat_hadamard(ctx0, v, a->self_v_rot[il]);
++        const auto * cache = a->mctx;
++        if (!sparse) {
++            if (auto * scale = cache->get_k_scale(il)) k = ggml_div(ctx0, k, scale);
++            if (auto * scale = cache->get_v_scale(il)) v = ggml_div(ctx0, v, scale);
++        }
++        ggml_build_forward_expand(gf, v);
++        ggml_build_forward_expand(gf, k);
++        ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, a->get_k_idxs(), il));
++        ggml_build_forward_expand(gf, cache->cpy_v(ctx0, v, a->get_v_idxs(), il));
++        return;
++    }
++    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il); extern bool pi_prompt_tail; if (n_tokens == 256 || pi_prompt_tail) return;
+     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+ 
++    if (crop_ffn) {
++        GGML_ASSERT(res_hc->ne[2] == n_tokens);
++        res_hc = ggml_view_3d(ctx0, res_hc, n_embd, hc, 1, res_hc->nb[1],
++                              res_hc->nb[2], (n_tokens - 1) * res_hc->nb[2]);
++    }
+     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+     cur    = ffn_mix.cur;
+     cur    = build_layer_ffn(cur, il);
+     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+ 
+     // the next draft step reads this residual as its h
+-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
++    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+     ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+-    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
+-    cb(res->t_h_nextn, "h_nextn", il);
+-    ggml_build_forward_expand(gf, res->t_h_nextn);
++    if (cparams.embeddings_nextn_masked && flat_out->ne[1] == 1) {
++        // The head reads the copy, so it's complete before result_norm is read.
++        flat_out = ggml_cpy(ctx0, flat_out, pi_mtp_state);
++    } else {
++        res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
++        cb(res->t_h_nextn, "h_nextn", il);
++        ggml_build_forward_expand(gf, res->t_h_nextn);
++    }
+ 
+     hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
+             layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
+@@ -678,9 +736,7 @@
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
+-    cb(cur, "result_output", -1);
+-    res->t_logits = cur;
++    ggml_build_forward_expand(gf, cur);
+ }
+ 
+ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
+@@ -820,10 +876,10 @@
+     ggml_set_input(inp->tail_idxs);
+ 
+     // set_input fills them all, so keep them allocated even when no op reads them
+-    ggml_build_forward_expand(gf, inp->pool_cells);
+-    ggml_build_forward_expand(gf, inp->pool_idxs);
+-    ggml_build_forward_expand(gf, inp->pool_mask);
+-    ggml_build_forward_expand(gf, inp->tail_idxs);
++    ggml_build_forward_expand(gf, ggml_view_1d(ctx0, inp->pool_cells, 1, 0));
++    ggml_build_forward_expand(gf, ggml_view_1d(ctx0, inp->pool_idxs, 1, 0));
++    ggml_build_forward_expand(gf, ggml_view_1d(ctx0, inp->pool_mask, 1, 0));
++    ggml_build_forward_expand(gf, ggml_view_1d(ctx0, inp->tail_idxs, 1, 0));
+ 
+     inp->n_kv  = mctx_idx->get_n_kv();
+     inp->n_new = mctx_hyb->get_n_kpool_new();
+@@ -941,7 +997,7 @@
+     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+     // the older pools come from the rows earlier ubatches wrote
+     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
++    if (n_pool * kpool <= hparams.indexer_top_k) return nullptr; ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+     cb(pooled, "indexer_k", il);
+ 
+@@ -1317,14 +1373,53 @@
+ 
+     const float eps_norm = hparams.f_norm_rms_eps;
+ 
+-    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+-    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
++    if (n_tokens == 4 && n_outputs == 4) {
++        auto qk = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, 2*num_k_heads, n_seq_tokens, n_seqs,
++                q_conv->nb[1], q_conv->nb[2], q_conv->nb[3], 0);
++        qk = build_gdn_l2_norm(ctx0, qk, eps_norm);
++        q_conv = ggml_view_4d(ctx0, qk, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
++                qk->nb[1], qk->nb[2], qk->nb[3], 0);
++        k_conv = ggml_view_4d(ctx0, qk, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
++                qk->nb[1], qk->nb[2], qk->nb[3], num_k_heads*qk->nb[1]);
++    } else {
++        q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
++        k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
++    }
+ 
+     cb(q_conv, "q_conv_predelta", il);
+     cb(k_conv, "k_conv_predelta", il);
+     cb(v_conv, "v_conv_predelta", il);
+ 
+-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
++    ggml_tensor * output;
++    auto storage = ssm_states_all->view_src;
++    if (n_tokens == 4 && n_outputs == 4 && n_seqs == 1 && inp->rs_in_place &&
++            cparams.rs_replay && cparams.n_rs_seq == 3 && storage && storage->buffer &&
++            !ggml_backend_buffer_is_host(storage->buffer)) {
++        // Single-cell in-place replay needs no gather. The Vulkan scan reads
++        // and rewrites only its own state column, after replaying rep_n tokens.
++        auto pk = ggml_reshape_4d(ctx0, mctx_cur->get_spk_l(il), head_k_dim, num_k_heads, 4, 1);
++        auto pv = ggml_reshape_4d(ctx0, mctx_cur->get_spv_l(il), head_v_dim, num_v_heads, 4, 1);
++        auto gb = ggml_reshape_4d(ctx0, mctx_cur->get_spgb_l(il), 1, num_v_heads, 8, 1);
++        auto scan = ggml_gated_delta_net_ext(ctx0, q_conv, k_conv, v_conv, gate, beta,
++                                             state, pk, pv, gb, inp->rep_n, true);
++        GGML_ASSERT(ggml_nbytes(scan) == ggml_nbytes(storage));
++        GGML_ASSERT(ssm_states_all->view_offs == 4*scan->nb[1]);
++        scan->buffer = storage->buffer;
++        scan->data = storage->data;
++        ggml_build_forward_expand(gf, scan);
++        output = ggml_view_4d(ctx0, scan, head_v_dim, num_v_heads, 4, 1,
++                              sizeof(float)*head_v_dim, scan->nb[1], scan->nb[1]*4, 0);
++        cb(output, "attn_output", il);
++        // The old pending inputs are still needed until the entire scan
++        // completes. Preserve GGML's read-after-write and write-after-read edges.
++        auto store = [&](ggml_tensor * src, ggml_tensor * dst) {
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
++        };
++        store(k_conv, pk);
++        store(v_conv, pv);
++        store(gate, ggml_view_1d(ctx0, gb, 4*num_v_heads, 0));
++        store(beta, ggml_view_1d(ctx0, gb, 4*num_v_heads, 4*gb->nb[2]));
++    } else output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+ 
+     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+             ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
+@@ -1369,7 +1464,20 @@
+ 
+     // shared experts, as in the Qwen3Next reference
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
++        auto g = model.layers[il].ffn_gate_shexp;
++        auto u = model.layers[il].ffn_up_shexp;
++        ggml_tensor * ffn_shexp;
++        if (n_tokens == 4 && n_outputs == 4 && g && g->type == GGML_TYPE_Q8_0 &&
++                ggml_are_same_shape(g, u) && u->type == g->type && g->buffer && g->buffer == u->buffer &&
++                uintptr_t(g->data) + ggml_nbytes(g) == uintptr_t(u->data) &&
++                !(hparams.swiglu_clamp_shexp[il] > 1e-6f)) {
++            auto gu = ggml_new_tensor_2d(ctx0, g->type, g->ne[0], 2*g->ne[1]);
++            gu->buffer = g->buffer;
++            gu->data = g->data;
++            ggml_format_name(gu, "blk.%d.ffn_joint_shexp.weight", il);
++            auto act = ggml_swiglu(ctx0, build_lora_mm(gu, cur));
++            ffn_shexp = build_lora_mm(model.layers[il].ffn_down_shexp, act);
++        } else ffn_shexp =
+             build_ffn(cur,
+                 model.layers[il].ffn_up_shexp, NULL,
+                 model.layers[il].ffn_gate_shexp, NULL,
+@@ -1491,7 +1599,12 @@
+ 
+         const bool prefetch = model.can_prefetch.count(ple);
+         if (prefetch) {
+-            llama_prefetch_rows(ple, idx.data(), idx.size());
++            extern void warm_rows(const ggml_tensor *,const int32_t *,size_t);
++            extern void pair_rows(const ggml_tensor *,const int32_t *,size_t);
++            extern bool verify_pair;
++            if(n_tokens<=9 && verify_pair) pair_rows(ple,idx.data(),idx.size());
++            else if(n_tokens==1) warm_rows(ple,idx.data(),idx.size());
++            else llama_prefetch_rows(ple,idx.data(),idx.size());
+         }
+     }
+ 
+@@ -1507,6 +1620,19 @@
+         int64_t              state_cols,
+         int64_t              channels,
+         int                  il) {
++    if (n_tokens == 4 && n_outputs == 4 && ubatch.n_seqs == 1 && inp->rs_in_place &&
++            cparams.rs_replay && cparams.n_rs_seq == 3 && conv_states_all->ne[1] == 1 &&
++            conv_states_all->type == GGML_TYPE_F32 && conv_states_all->buffer &&
++            !ggml_backend_buffer_is_host(conv_states_all->buffer)) {
++        // Gather the retained window before replacing that same history. All
++        // four new tokens are pending, so concat already produces the full row.
++        auto hist = ggml_reshape_3d(ctx0, conv_states_all, channels, state_cols + 4, 1);
++        auto ids = state_cols == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
++        auto cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, ids), x, 1);
++        cols->buffer = conv_states_all->buffer;
++        cols->data = conv_states_all->data;
++        return ggml_cont(ctx0, ggml_transpose(ctx0, cols));
++    }
+     if (cparams.rs_replay) {
+         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
+     }
+--- a/schedule.cpp
++++ b/schedule.cpp
+@@ -1,3 +1,5 @@
++#include "ggml-backend-impl.h"
++#include "ggml-impl.h"
+ struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph0, int i0, int i1) {
+     struct ggml_cgraph cgraph = {
+         /*.size             =*/ 0,
+@@ -158,6 +160,10 @@
+ }
+ 
+ 
++#include "readback.hpp"
++#include "timing.hpp"
++#include "replay.hpp"
++void ple_tail_begin(); void ple_tail_end();
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -286,9 +292,10 @@
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+-    int prev_backend_id = -1;
++    int prev_backend_id = -1, staged = -1;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
++        timing::Split split_timer(split_id);
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -308,7 +315,7 @@
+         bool host_read_pending = false;
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+-            if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
++            if (split_id != staged && !ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+             }
+         }
+@@ -318,14 +325,33 @@
+         }
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+-        ggml_backend_sched_prefetch_inputs(sched, split_id);
++        extern bool pi_bulk;
++        extern ggml_tensor * device_mirror(ggml_tensor *);
++        struct Mirror {
++            ggml_tensor * target;
++            ggml_tensor previous;
++            Mirror(ggml_tensor * t, ggml_tensor * src) : target(t),previous(*t) { *t=*src; }
++            ~Mirror() { *target=previous; }
++        };
++        std::vector<Mirror> swaps;
++        if(pi_bulk) swaps.reserve(split->n_inputs);
++        const bool batch_reads = can_batch(sched, split_id);
++        if (batch_reads) sched->n_prefetched = 0;
++        else if (!pi_bulk) ggml_backend_sched_prefetch_inputs(sched, split_id);
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
++                if (pi_bulk && ggml_backend_dev_type(split_backend->device)==GGML_BACKEND_DEVICE_TYPE_GPU) {
++                    if (auto fast = device_mirror(input)) {
++                        swaps.emplace_back(ggml_backend_sched_split_input_copy(sched,split,input_id), fast);
++                        continue;
++                    }
++                }
+                 ggml_backend_sched_copy_input(sched, split, input_id);
+             }
+         }
+ 
++        split_timer.loaded(split_backend);
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+@@ -349,14 +375,35 @@
+ 
+                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+ 
+-                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
++                const bool tail = need && !std::strcmp(t->name, "result_norm") &&
++                    t->type == GGML_TYPE_F32 && t->ne[0] == 2048 && (t->ne[1] >= 1 && t->ne[1] <= 9);
++                const bool eligible = replay_decode && j0 == 0 && sched->n_copies == 1 &&
++                    (tail || (batch_reads && !need)) && split_backend->iface.get_tensor_async &&
++                    ggml_backend_dev_type(split_backend->device) == GGML_BACKEND_DEVICE_TYPE_GPU;
++                bool read_done = false;
++                enum ggml_status ec = eligible
++                    ? compute_reusable(split_backend, &gv, split_id, split->graph.uid, tail, sched, read_done)
++                    : ggml_backend_graph_compute_async(split_backend, &gv);
+                 if (ec != GGML_STATUS_SUCCESS) {
+                     return ec;
+                 }
+ 
+                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
+-                ggml_backend_synchronize(split_backend);
+-
++                if (eligible && tail) {
++                    if (!read_done) queue_hidden(split_backend, t);
++                    else pi_read_complete();
++                    ple_tail_begin();
++                }
++                if (!need && batch_reads && j1 + 1 == split->graph.n_nodes) {
++                    if (!read_done) queue_reads(sched, split_id);
++                    staged = split_id + 1;
++                }
++                if (!read_done) {
++                    timing::Wait sync_timer;
++                    ggml_backend_synchronize(split_backend);
++                }
++
++                if (eligible && tail) ple_tail_end();
+                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                     break;
+                 }
+@@ -392,6 +439,24 @@
+     return ggml_backend_sched_compute_splits(sched);
+ }
+ 
++
++extern ggml_tensor * device_mirror(ggml_tensor *);
++static void split_mirrors(ggml_backend_sched_t s, ggml_cgraph * graph) {
++    ggml_backend_sched_split_graph(s,graph);
++    if (s->n_copies!=1) return;
++    for(int i=0;i<s->n_splits;i++) {
++        auto & split=s->splits[i];
++        if(ggml_backend_dev_type(s->backends[split.backend_id]->device)!=GGML_BACKEND_DEVICE_TYPE_GPU) continue;
++        for(int j=0;j<split.n_inputs;j++) {
++            auto & edge=split.inputs[j];
++            if(!edge.is_split_copy) continue;
++            if(auto w=device_mirror(edge.tensor)) {
++                *edge.copy=*w;
++                edge.requires_copy=false;
++            }
++        }
++    }
++}
+ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+     bool backend_ids_changed = false;
+     for (int i = 0; i < sched->graph.n_nodes; i++) {
+@@ -454,13 +519,13 @@
+     return true;
+ }
+ 
+-bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
++bool pi_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
+     GGML_ASSERT(sched);
+     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
+ 
+     ggml_backend_sched_synchronize(sched);
+ 
+-    ggml_backend_sched_split_graph(sched, measure_graph);
++    split_mirrors(sched, measure_graph);
+ 
+     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+         return false;
+@@ -471,7 +536,7 @@
+     return true;
+ }
+ 
+-bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
++bool pi_alloc(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     GGML_ASSERT(sched);
+     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
+     GGML_ASSERT(!sched->is_alloc);
+@@ -479,7 +544,7 @@
+     sched->cur_copy = sched->next_copy;
+     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+ 
+-    ggml_backend_sched_split_graph(sched, graph);
++    split_mirrors(sched, graph);
+ 
+     if (!ggml_backend_sched_alloc_splits(sched)) {
+         return false;
