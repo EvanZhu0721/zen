@@ -10,10 +10,11 @@ layout(std430,binding=4) readonly buffer ExpertTiles { uint tiles[]; };
 void compose(uint expert) {
     const uint width = 53760u;  // 840 KiB in uvec4s, eight pairs per invocation.
     uint slot = gl_NumWorkGroups.y == 257u ? 0u : s[65+expert];
+    if (gl_NumWorkGroups.x==5u && slot==0u) return;
     uint step = gl_NumWorkGroups.x * 64u;
     uint dst = expert*width;
     if (slot != 0u) {
-        uint src = (slot-1u)*width;
+        uint src = s[2880u+slot]*width;
         for (uint i=gl_GlobalInvocationID.x; i<width; i+=2u*step) {
             uvec4 a=slots[src+i], b=slots[src+i+step];
             stage[dst+i]=a;

@@ -18,7 +18,8 @@ def prepare(src, gen, glslang):
     from native.kernels import write_header
 
     gen.mkdir(parents=True, exist_ok=True)
-    for name in ("llama-context.cpp", "llama-memory-recurrent.cpp", "models/qwen4exp.cpp"):
+    for name in ("llama-context.cpp", "llama-memory-recurrent.cpp", "llama-mmap.cpp",
+                 "llama-graph.cpp", "models/qwen4exp.cpp"):
         unit = src / "src" / name
         (gen / unit.name).write_text(unit.read_text("utf8"), encoding="utf8", newline="\n")
     (gen / "schedule.cpp").write_text(scheduler_base(src / "ggml/src"), encoding="utf8", newline="\n")
@@ -27,7 +28,7 @@ def prepare(src, gen, glslang):
                    cwd=gen, env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(gen.parent)), check=True)
     write_header(gen / "kernels.inc")
     with (gen / "many.inc").open("wb") as out:
-        subprocess.run(["node", NATIVE / "shaders.cjs", glslang], stdout=out, check=True)
+        subprocess.run(["node", NATIVE / "shaders.cjs", glslang, gen / "fjord.inc"], stdout=out, check=True)
 
 
 def main():

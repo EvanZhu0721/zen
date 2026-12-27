@@ -1,4 +1,4 @@
-"""Cascade's live path. The backend owns both contexts for one sequence."""
+"""Cove's live path. The backend owns both contexts for one sequence."""
 from ctypes import c_int32
 
 from policy import choose
@@ -53,7 +53,7 @@ def generate(b, ids, count, history):
             pending.append(token)
             if accepted == depth or token != batch[accepted + 1]:
                 break
-            if model.pi_stop(token):
+            if committed + len(pending) == count or model.pi_stop(token):
                 accepted += 1
                 break
         if len(pending) < width and not model.trim_main(width - len(pending)):

@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(zen LANGUAGES CXX)
 if(NOT MINGW OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "Cascade requires 64-bit MinGW-w64 on Windows")
+    message(FATAL_ERROR "Cove requires 64-bit MinGW-w64 on Windows")
 endif()
 
 # Use the pinned upstream source list and model unity builds. Replace only
-# the three modified translation units. No edits in the supplied checkout.
+# the modified translation units. No edits in the supplied checkout.
 set(BUILD_SHARED_LIBS ON)
 set(LLAMA_VERSION_BASE 1.1.1)
 set(LLAMA_VERSION_MAJOR 1)
@@ -17,11 +17,12 @@ target_include_directories(ggml INTERFACE "${LLAMA_SRC}/ggml/include")
 target_link_libraries(ggml INTERFACE "${RUNTIME}/ggml.dll" "${RUNTIME}/ggml-cpu-zen4.dll" "${RUNTIME}/ggml-base.dll")
 add_subdirectory("${LLAMA_SRC}/src" upstream)
 get_target_property(units llama SOURCES)
-list(FILTER units EXCLUDE REGEX "(^|/)(llama-context|llama-memory-recurrent|qwen4exp)\\.cpp$")
+list(FILTER units EXCLUDE REGEX "(^|/)(llama-context|llama-memory-recurrent|llama-graph|llama-mmap|qwen4exp)\\.cpp$")
 set_property(TARGET llama PROPERTY SOURCES "${units}")
 
 set(gen "${CMAKE_BINARY_DIR}/generated")
 set(added "${gen}/llama-context.cpp" "${gen}/llama-memory-recurrent.cpp"
+          "${gen}/llama-mmap.cpp" "${gen}/llama-graph.cpp"
           "${gen}/qwen4exp.cpp" "${gen}/schedule.cpp" "${CMAKE_SOURCE_DIR}/native/trunk.cpp")
 target_sources(llama PRIVATE ${added})
 set_source_files_properties(${added} TARGET_DIRECTORY llama PROPERTIES

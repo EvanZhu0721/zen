@@ -9,6 +9,8 @@ The [upstream MIT license](LICENSE.llama.cpp) applies to all llama.cpp and GGML 
 | Source in b13171 | Use in Zen |
 | --- | --- |
 | `src/llama-context.cpp` | Context reuse, draft graph slots, scheduler entry points |
+| `src/llama-graph.cpp` | Dense projection splits for prefill |
+| `src/llama-mmap.cpp` | Register mapped GGUF shards for loading expert mirrors |
 | `src/llama-memory-recurrent.cpp` | Recurrent state layout for four-row replay |
 | `src/models/qwen4exp.cpp` | Trunk and MTP graphs, residency, prefetch, output projection |
 | `ggml/src/ggml.c`, `ggml/src/ggml-backend.cpp` | [scheduler.py](scheduler.py) selects the functions used to form the local `schedule.cpp` before applying the scheduler portion of the diff |

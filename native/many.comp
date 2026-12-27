@@ -106,9 +106,9 @@ void main() {
         s[320+dst] = key+1;
         s[65+key] = dst;
         s[2816+lane] = key;
-        s[704+lane] = dst-1;
+        s[704+lane] = s[2880+dst];
     }
     for (uint j=lane+1; j<=end; j+=64)
         if (age[j] == step) s[512+j] = step;
-    if (lane < count) s[768+off] = (slot != 0 ? slot : assigned[e])-1;
+    if (lane < count) s[768+off] = s[2880+(slot != 0 ? slot : assigned[e])];
 }

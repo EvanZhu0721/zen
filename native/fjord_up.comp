@@ -1,0 +1,42 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Host { uvec4 host[]; };
+layout(std430,binding=1) readonly buffer Slots { uvec4 slots[]; };
+layout(std430,binding=2) readonly buffer Meta { uint s[]; };
+layout(std430,binding=3) writeonly buffer Stage { uvec4 stage[]; };
+
+layout(std430,binding=4) readonly buffer ExpertTiles { uint tiles[]; };
+
+
+layout(std430,binding=5) readonly buffer Plan { uint identity[]; };
+void compose(uint expert) {
+    const uint width = 53760u;  // 840 KiB in uvec4s, eight pairs per invocation.
+    uint slot = gl_NumWorkGroups.y == 257u ? 0u : s[65+expert];
+    uint bank = gl_NumWorkGroups.y - 257u;
+    if (slot==0u && (identity[2u*expert+2u] & (1u<<bank))!=0u) return;
+    uint step = gl_NumWorkGroups.x * 64u;
+    uint dst = expert*width;
+    if (slot != 0u) {
+        uint src = s[2880u+slot]*width;
+        for (uint i=gl_GlobalInvocationID.x; i<width; i+=2u*step) {
+            uvec4 a=slots[src+i], b=slots[src+i+step];
+            stage[dst+i]=a;
+            stage[dst+i+step]=b;
+        }
+    } else {
+        for (uint i=gl_GlobalInvocationID.x; i<width; i+=2u*step) {
+            uvec4 a=host[dst+i], b=host[dst+i+step];
+            stage[dst+i]=a;
+            stage[dst+i+step]=b;
+        }
+    }
+}
+
+void main() {
+    // GGML's matmul-ID tile list stores (expert, rows) pairs grouped by expert.
+    // Repeated tiles use the same weights. Visit just the first tile of each run.
+    for (uint j=gl_WorkGroupID.y; j<tiles[0]; j+=gl_NumWorkGroups.y) {
+        uint e=tiles[2u*j+1u];
+        if (j==0u || e!=tiles[2u*j-1u]) compose(e);
+    }
+}

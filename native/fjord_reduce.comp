@@ -1,0 +1,103 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=3) coherent buffer Scratch { uint io[]; };
+layout(std430,binding=4) readonly buffer InputData { uint inputData[]; };
+layout(std430,binding=5) buffer OutputData { uint outputData[]; };
+layout(std430,binding=6) readonly buffer Routes { uint ids[]; };
+layout(push_constant) uniform Params { uint pitch, side, loan, wide; } p;
+#define BLOCKS 2u
+layout(std430,binding=0) readonly buffer Mirror { uint host[]; };
+layout(std430,binding=1) readonly buffer Slots { uint localW[]; };
+layout(std430,binding=2) readonly buffer Map { uint meta[]; };
+
+shared float sums[64];
+
+// Each eight consecutive invocations reproduce one __m256 accumulator.
+// Two consecutive 210-byte blocks occupy 105 words. Only the odd block
+// needs the next half-word. The very last scale d is read separately.
+uint rawWord(bool hit, uint i) {
+    return hit ? localW[i] : host[i];
+}
+uint wordAt(bool hit, uint i, bool odd) {
+    uint a = rawWord(hit,i);
+    if (!odd) return a;
+    return (a >> 16) | (rawWord(hit,i+1u) << 16);
+}
+int dot4(uint a, uint b) {
+    return int(a & 255u) * bitfieldExtract(int(b),0,8)
+         + int((a>>8) & 255u) * bitfieldExtract(int(b),8,8)
+         + int((a>>16) & 255u) * bitfieldExtract(int(b),16,8)
+         + int(a>>24) * bitfieldExtract(int(b),24,8);
+}
+float project(bool hit, uint expert, uint row, uint inputRow, uint lane) {
+    uint start = expert*215040u + row*(BLOCKS*105u/2u);
+    precise float acc = 0.0;
+    for (uint b=0u; b<BLOCKS; ++b) {
+        bool odd = (b&1u)!=0u;
+        uint w = start + b*105u/2u;
+        uint x = (BLOCKS==8u ? 32u : 2368u) + (inputRow*BLOCKS+b)*73u;
+        uint ds = rawWord(hit,w+52u);
+        precise float d = uintBitsToFloat(io[x])*unpackHalf2x16(ds)[odd ? 1 : 0];
+        // AVX2 subtracts a whole pair of scaled 16-element sums in
+        // lane j, even though its positive terms span all eight groups.
+        int pairS = int(wordAt(hit,w+48u+lane/2u,odd));
+        int off = int(lane&1u)*16;
+        int bs = int(io[x+65u+lane]);
+        int z = bitfieldExtract(bs,0,16)*bitfieldExtract(pairS,off,8)
+              + bitfieldExtract(bs,16,16)*bitfieldExtract(pairS,off+8,8);
+        int v = -32*z;
+        for (uint h=0u; h<2u; ++h) {
+            uint a = wordAt(hit,w+16u*h+lane,odd);
+            uint c = wordAt(hit,w+16u*h+8u+lane,odd);
+            uint hi = wordAt(hit,w+32u+8u*h+lane,odd);
+            uint t = x+1u+32u*h+lane;
+            int loS = int(wordAt(hit,w+48u+2u*h,odd));
+            int hiS = int(wordAt(hit,w+49u+2u*h,odd));
+            int k = int(lane/4u)*8;
+            v += dot4((a&0x0f0f0f0fu)|((hi<<4)&0x30303030u),io[t]) * bitfieldExtract(loS,k,8);
+            v += dot4((c&0x0f0f0f0fu)|((hi<<2)&0x30303030u),io[t+8u]) * bitfieldExtract(loS,k+16,8);
+            v += dot4(((a>>4)&0x0f0f0f0fu)|(hi&0x30303030u),io[t+16u]) * bitfieldExtract(hiS,k,8);
+            v += dot4(((c>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u),io[t+24u]) * bitfieldExtract(hiS,k+16,8);
+        }
+        acc = fma(d,float(v),acc);
+    }
+    return acc;
+}
+float horizontal(uint i) {
+    precise float even = (sums[i+4u]+sums[i]) + (sums[i+6u]+sums[i+2u]);
+    precise float odd = (sums[i+5u]+sums[i+1u]) + (sums[i+7u]+sums[i+3u]);
+    precise float result = even+odd;
+    return result;
+}
+void main() {
+    uint i = gl_LocalInvocationIndex, lane = i&7u;
+    uint route = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.x*8u+i/8u;
+    uint x = BLOCKS==8u ? route/8u : route;
+    uint id = io[route];
+    float part = 0.0;
+    if (id<256u) {
+        uint slot = p.loan!=0u ? 0u : meta[65u+id];
+#ifdef PAIR
+        // The two banks share a slot permutation. Each mirror has 256 experts.
+        uint side = gl_WorkGroupID.z;
+        if (slot!=0u) part = project(true,side*meta[35u]+meta[2880u+slot],row,x,lane);
+        else part = project(false,side*256u+id,row,x,lane);
+#else
+        if (slot!=0u) part = project(true,meta[2880u+slot],row,x,lane);
+        else part = project(false,id,row,x,lane);
+#endif
+    }
+    sums[i] = part;
+    barrier();
+
+    if (lane!=0u) return;
+    uint bits=floatBitsToUint(horizontal(i));
+#ifdef PAIR
+    uint at=route*512u+row;
+    io[7040u+gl_WorkGroupID.z*16384u+at]=bits;
+    if (gl_WorkGroupID.z==p.side) outputData[at]=bits;
+#else
+    outputData[route*2048u+row]=bits;
+#endif
+}

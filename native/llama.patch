@@ -1,3 +1,112 @@
+--- a/llama-graph.cpp
++++ b/llama-graph.cpp
+@@ -1905,18 +1905,86 @@
+     return s;
+ }
+ 
++
++// ggml_vk_guess_split_k for RDNA3, 96 CU, N > 64, K >= 2048.
++// An unreported CU count or a forced M split gives 1 for all three widths.
++static int page_splits(int64_t m, int64_t n, int64_t k, int bm, int bn) {
++    if (n < bn) return 1;
++    const auto tiles = ((m + bm - 1)/bm) * ((n + bn - 1)/bn);
++    int s = 1;
++    if (tiles <= 48) {
++        s = std::min(8, int(96/tiles));
++    } else if (tiles <= 64 || (tiles > 96 && tiles <= 128)) {
++        s = 3;
++    }
++    while (s > 1 && ((k + s*256 - 1)/(s*256))*256*(s - 1) >= k) --s;
++    return s;
++}
++
++static bool restore_pages(int64_t m, int64_t width, int64_t cut, int64_t k, ggml_type type, ggml_prec src1) {
++    auto changes = [&](int bm, int bn) {
++        const int wide = page_splits(m, width, k, bm, bn);
++        return wide != page_splits(m, cut, k, bm, bn) || wide != page_splits(m, 512, k, bm, bn);
++    };
++    // Non-coopmat2 tile selector. The graph API doesn't expose the driver
++    // gate for large tiles, or whether the Q8_1 cm1 pipelines are enabled.
++    if (m <= 32) return changes(32, 32);
++    if (m <= 64) return changes(64, 64);
++    const bool q8 = src1 == GGML_PREC_UNDEFINED || src1 == GGML_PREC_Q8 || src1 == GGML_PREC_Q4;
++    const bool two_scales = type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_NVFP4;
++    return changes(64, 64) || changes(128, 128) || (two_scales && q8 && changes(64, 128));
++}
++
+ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * w,
+           ggml_tensor * cur) const {
+     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+-
+-    if (w->type == GGML_TYPE_NVFP4) {
+-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+-    }
+-
+-    prec_policy.apply(res, w);
++    auto project = [&](ggml_tensor * input) {
++        auto * part = ggml_mul_mat_ext(ctx0, w, input, get_weight_scale(w), get_input_scale(w));
++        if (w->type == GGML_TYPE_NVFP4) {
++            ggml_prec_set_acc(part, GGML_PREC_BF16);
++        }
++        prec_policy.apply(part, w);
++        return part;
++    };
++    ggml_tensor * res;
++    const int64_t width = cur_mm->ne[1];
++    const int64_t cut = 1+(width-1)%512;
++    if (width > 512 && cut > 8 && (width == n_tokens || (n_tokens>1024 && width==1024)) &&
++            cur_mm->ne[0] >= 2048 && cur_mm->ne[0] % 64 == 0 && w->ne[1] > 1 &&
++            ggml_is_matrix(w) && ggml_is_matrix(cur_mm) && cur_mm->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(cur_mm) && w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
++            (!(true) || cut <= 64 || restore_pages(w->ne[1],width,cut,cur_mm->ne[0],w->type,prec_policy.get_src1(w)))) {
++        const size_t stride = cur_mm->nb[1];
++        const int64_t m = w->ne[1];
++        const size_t align = ggml_backend_buffer_get_alignment(w->buffer);
++        ggml_tensor * out = nullptr;
++        if ((cut*m*sizeof(float))%align==0 && true) {
++            out=ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,m,width);
++            ggml_set_param(out);
++            out->src[0]=cur_mm;
++            res=ggml_view_2d(ctx0,out,m,width,out->nb[1],0);
++        } else {
++            res=nullptr;
++        }
++        for (int64_t at=0, index=1; at<width; ++index) {
++            const int64_t len = width-at>1024 || width-at==512 ? 512 : cut;
++            auto * input=ggml_view_2d(ctx0,cur_mm,cur_mm->ne[0],len,stride,at*stride);
++            auto * part=project(input);
++            if (out) {
++                input->src[1]=out;
++                part->view_src=out;
++                part->view_offs=at*out->nb[1];
++                res->src[index]=part;
++            } else {
++                res=res ? ggml_concat(ctx0,res,part,1) : part;
++            }
++            at+=len;
++        }
++    } else {
++        res = project(cur_mm);
++    }
+ 
+     for (const auto & lora : *loras) {
+         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+--- a/llama-mmap.cpp
++++ b/llama-mmap.cpp
+@@ -829,6 +829,10 @@
+         }
+ 
+         addr = MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0);
++        if (addr) {
++            extern void mirror_shard(void *, const void *, size_t);
++            mirror_shard(hFile, addr, size);
++        }
+         DWORD error = GetLastError();
+ 
+         if (addr == NULL) {
 --- a/llama-context.cpp
 +++ b/llama-context.cpp
 @@ -1,4 +1,6 @@
@@ -70,7 +179,26 @@
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              ret = GGML_STATUS_ALLOC_FAILED;
              return nullptr;
-@@ -2417,7 +2459,25 @@
+@@ -1890,7 +1932,17 @@
+         //const auto t_start_us = ggml_time_us();
+ 
+         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+-        res->set_inputs(&ubatch);
++        extern bool pi_prime_active();
++        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !ubatch.embd_state && pi_prime_active()) {
++            extern float * pi_prime_input(const std::vector<int32_t> &, std::vector<float> &);
++            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
++            std::vector<float> packed;
++            auto input = ubatch; // the cached graph parameters never own a borrowed pointer
++            input.embd_state = pi_prime_input(ubatch.data->batch_idxs, packed);
++            res->set_inputs(&input);
++        } else {
++            res->set_inputs(&ubatch);
++        }
+ 
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+@@ -2417,7 +2469,25 @@
  
          ggml_status status;
  
@@ -96,7 +224,7 @@
  
          if (!res) {
              // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
-@@ -3113,7 +3173,7 @@
+@@ -3113,7 +3183,7 @@
          } else {
              ggml_backend_sched_split_graph(sched.get(), gf);
          }
@@ -105,7 +233,7 @@
          GGML_ASSERT(!sizes);
          LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
          return nullptr;
-@@ -5253,3 +5313,13 @@
+@@ -5253,3 +5323,13 @@
  llama_context * llama_get_ctx_other(struct llama_context * ctx) {
      return ctx->get_cparams().ctx_other;
  }
@@ -147,6 +275,24 @@
          ggml_format_name(r, "cache_r_l%d", i);
          ggml_format_name(s, "cache_s_l%d", i);
          r_l[i] = r;
+@@ -921,7 +929,7 @@
+     io.write(&cell_count, sizeof(cell_count));
+ 
+     state_write_meta(io, cell_ranges, seq_id);
+-    state_write_data(io, cell_ranges_data);
++    if (!(flags & (1u << 30))) state_write_data(io, cell_ranges_data);
+ }
+ 
+ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+@@ -940,7 +948,7 @@
+     res = res && meta_read;
+ 
+     try {
+-        res = res && state_read_data(io, cell_count);
++        if (!(flags & (1u << 30))) res = res && state_read_data(io, cell_count);
+     } catch (...) {
+         res = false;
+     }
 --- a/qwen4exp.cpp
 +++ b/qwen4exp.cpp
 @@ -1,3 +1,4 @@
@@ -215,7 +361,7 @@
      ggml_tensor * h = inp->h;
 -
 -    res->add_input(std::move(inp));
-+    if (n_tokens == 1 && ubatch.token && !ubatch.embd_state) {
++    extern bool pi_prime_active(); if (n_tokens == 1 && ubatch.token && !ubatch.embd_state && !pi_prime_active()) {
 +        // next_draft passes only a token. Anchors always supply verified states.
 +        auto token = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp());
 +        token->tokens = inp->tokens;
@@ -320,7 +466,22 @@
  }
  
  std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
-@@ -820,10 +876,10 @@
+@@ -736,6 +792,14 @@
+ 
+     void set_input(const llama_ubatch * ubatch) override {
+         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
++        if (ubatch->n_tokens > 512) {
++            const auto * slots = static_cast<const int64_t *>(k_idxs->data);
++            GGML_ASSERT(ubatch->n_seqs_unq == 1 && ubatch->n_tokens <= 1536);
++            for (uint32_t i=0; i<ubatch->n_tokens; ++i)
++                GGML_ASSERT(slots[i] == slots[0]+i && slots[i] == ubatch->pos[i]);
++            GGML_ASSERT(n_kv == GGML_PAD(slots[0]+ubatch->n_tokens,256));
++            if (ubatch->n_tokens>1024) GGML_ASSERT(slots[0]%256==0);
++        }
+         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
+                               ubatch, new_pool_pos);
+     }
+@@ -820,10 +884,10 @@
      ggml_set_input(inp->tail_idxs);
  
      // set_input fills them all, so keep them allocated even when no op reads them
@@ -335,7 +496,7 @@
  
      inp->n_kv  = mctx_idx->get_n_kv();
      inp->n_new = mctx_hyb->get_n_kpool_new();
-@@ -941,7 +997,7 @@
+@@ -941,7 +1005,7 @@
      // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
      // the older pools come from the rows earlier ubatches wrote
      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
@@ -344,7 +505,51 @@
      pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
      cb(pooled, "indexer_k", il);
  
-@@ -1317,14 +1373,53 @@
+@@ -1188,7 +1252,42 @@
+ 
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+-    if (sel) {
++    constexpr int64_t page = 512;
++    if (n_tokens > page && inp_kpool && !sel && cparams.flash_attn && !cparams.training &&
++            !sel_rows && !inp->self_attn_mask.rows) {
++        const auto * cache = inp->mctx;
++        GGML_ASSERT(cache->type_k() == GGML_TYPE_F16 && cache->type_v() == GGML_TYPE_F16);
++        GGML_ASSERT(!inp->self_k_rot[il] && !inp->self_v_rot[il]);
++        ggml_build_forward_expand(gf, Qcur);
++        ggml_build_forward_expand(gf, Vcur);
++        ggml_build_forward_expand(gf, Kcur);
++        ggml_build_forward_expand(gf, cache->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
++        auto * k = cache->get_k(ctx0, il);
++        auto * v = cache->get_v(ctx0, il);
++        auto * mask = inp->self_attn_mask.raw;
++        auto * ids = inp->get_v_idxs();
++        GGML_ASSERT(k->ne[3]==1 && v->ne[3]==1 && v->ne[2]==k->ne[2]);
++        auto rows = [&](ggml_tensor * x, int64_t first, int64_t amount) {
++            return ggml_view_3d(ctx0,x,x->ne[0],x->ne[1],amount,x->nb[1],x->nb[2],first*x->nb[2]);
++        };
++        // Update only this V slice before forming the attention product.
++        // The masked suffix of a partially occupied KV tile is still read.
++        cur = nullptr;
++        for (int64_t first=0; first<n_tokens; ) {
++            const int64_t remaining = n_tokens-first;
++            const int64_t count = remaining>2*page || remaining<=page ? page : remaining-page;
++            const int64_t width = k->ne[2] - GGML_PAD(remaining-count,256);
++            auto * idx = ggml_view_1d(ctx0,ids,count,first*ids->nb[0]);
++            ggml_build_forward_expand(gf,cache->cpy_v(ctx0,rows(Vcur,first,count),idx,il));
++            auto * m = ggml_view_2d(ctx0,mask,width,count,mask->nb[1],first*mask->nb[1]);
++            if (!ggml_is_contiguous(m)) m = ggml_cont(ctx0,m);
++            auto * step = build_attn_mha(rows(Qcur,first,count),rows(k,0,width),rows(v,0,width),
++                    m,nullptr,nullptr,nullptr,nullptr,nullptr,0,kq_scale,il);
++            cur = cur ? ggml_concat(ctx0,cur,step,1) : step;
++            first += count;
++        }
++        cb(cur,"kqv_out",il);
++    } else if (sel) {
+         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+     } else {
+         cur = build_attn(inp,
+@@ -1317,14 +1416,53 @@
  
      const float eps_norm = hparams.f_norm_rms_eps;
  
@@ -401,7 +606,45 @@
  
      ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
              ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
-@@ -1369,7 +1464,20 @@
+@@ -1353,8 +1491,8 @@
+         return cur;
+     }
+ 
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
++    auto experts = [&](ggml_tensor * rows) {
++        return build_moe_ffn(rows,
+             model.layers[il].ffn_gate_inp,
+             model.layers[il].ffn_up_exps,
+             model.layers[il].ffn_gate_exps,
+@@ -1365,11 +1503,47 @@
+             hparams.expert_weights_scale,
+             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+             nullptr, model.layers[il].ffn_gate_up_exps);
++    };
++    ggml_tensor * moe_out;
++    const int64_t span = cur->ne[1], partial = span%512;
++    auto * weights = model.layers[il].ffn_up_exps;
++    if (span > 512 && partial > 8 && partial < 32 && weights && weights->buffer &&
++            ggml_backend_buffer_is_host(weights->buffer)) {
++        auto view = [&](ggml_tensor * t, int64_t first, int64_t length) {
++            return ggml_view_2d(ctx0,t,t->ne[0],length,t->nb[1],first*t->nb[1]);
++        };
++        const int64_t at = span-512-partial;
++        auto * short_out = experts(view(cur,at,partial));
++        auto * body = view(cur,at+partial,512);
++        if (at) body = ggml_concat(ctx0,view(cur,0,at),body,1);
++        auto * long_out = experts(body);
++        if (at) {
++            auto * start = ggml_concat(ctx0,view(long_out,0,at),short_out,1);
++            moe_out = ggml_concat(ctx0,start,view(long_out,at,512),1);
++        } else {
++            moe_out = ggml_concat(ctx0,short_out,long_out,1);
++        }
++    } else {
++        moe_out = experts(cur);
++    }
+     cb(moe_out, "ffn_moe_out", il);
  
      // shared experts, as in the Qwen3Next reference
      if (model.layers[il].ffn_up_shexp != nullptr) {
@@ -423,7 +666,7 @@
              build_ffn(cur,
                  model.layers[il].ffn_up_shexp, NULL,
                  model.layers[il].ffn_gate_shexp, NULL,
-@@ -1491,7 +1599,12 @@
+@@ -1491,7 +1665,12 @@
  
          const bool prefetch = model.can_prefetch.count(ple);
          if (prefetch) {
@@ -437,7 +680,7 @@
          }
      }
  
-@@ -1507,6 +1620,19 @@
+@@ -1507,6 +1686,19 @@
          int64_t              state_cols,
          int64_t              channels,
          int                  il) {
@@ -532,7 +775,7 @@
          if (!sched->callback_eval) {
              enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
              if (ec != GGML_STATUS_SUCCESS) {
-@@ -349,14 +375,35 @@
+@@ -349,14 +375,37 @@
  
                  struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
  
@@ -545,6 +788,8 @@
 +                bool read_done = false;
 +                enum ggml_status ec = eligible
 +                    ? compute_reusable(split_backend, &gv, split_id, split->graph.uid, tail, sched, read_done)
++                    : replay_vk::fjord_active
++                    ? replay_vk::cache::fjord::compute(split_backend,&gv)
 +                    : ggml_backend_graph_compute_async(split_backend, &gv);
                  if (ec != GGML_STATUS_SUCCESS) {
                      return ec;
@@ -571,7 +816,7 @@
                  if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
                      break;
                  }
-@@ -392,6 +439,24 @@
+@@ -392,6 +441,24 @@
      return ggml_backend_sched_compute_splits(sched);
  }
  
@@ -596,7 +841,7 @@
  static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
      bool backend_ids_changed = false;
      for (int i = 0; i < sched->graph.n_nodes; i++) {
-@@ -454,13 +519,13 @@
+@@ -454,13 +521,13 @@
      return true;
  }
  
@@ -612,7 +857,7 @@
  
      if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
          return false;
-@@ -471,7 +536,7 @@
+@@ -471,7 +538,7 @@
      return true;
  }
  
@@ -621,7 +866,7 @@
      GGML_ASSERT(sched);
      GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
      GGML_ASSERT(!sched->is_alloc);
-@@ -479,7 +544,7 @@
+@@ -479,7 +546,7 @@
      sched->cur_copy = sched->next_copy;
      sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
  

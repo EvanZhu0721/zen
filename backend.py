@@ -20,6 +20,7 @@ if device is None:
 print("OpenCL", device.board_name_amd, file=sys.stderr, flush=True)
 ctx = cl.Context([device])
 queue = cl.CommandQueue(ctx)
+os.environ.update(ZEN_CURRENT_GRAPH="1", ZEN_COPY_EDGES="1", ZEN_SDMA="1")
 loader = os.add_dll_directory(str(lib))
 trunk = c.CDLL(str(ROOT / "build/trunk.dll"))
 trunk.pi_pack.argtypes = [c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p]

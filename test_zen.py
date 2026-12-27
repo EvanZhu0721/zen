@@ -130,6 +130,13 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(answer, "€")
         self.assertEqual(output.getvalue(), "€\n")
 
+    def test_limit_rolls_back_unreturned_drafts(self):
+        b = ScriptedBackend([3])
+        history = []
+        self.assertEqual(list(generate(b, [1] * 12, 2, history)), [100, 200])
+        self.assertEqual(history, [(3, 1)])
+        self.assertEqual(b.trims, [3])
+
     def test_stop_and_context(self):
         b = ScriptedBackend([3])
         b.stop = 201

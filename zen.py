@@ -1,4 +1,4 @@
-"""Local single-sequence chat for Zen Cascade on Windows x64."""
+"""Local single-sequence chat for Zen Cove on Windows x64."""
 import argparse
 import codecs
 import ctypes as ct

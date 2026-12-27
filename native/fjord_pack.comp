@@ -1,0 +1,178 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=3) coherent buffer Scratch { uint io[]; };
+layout(std430,binding=4) readonly buffer InputData { uint inputData[]; };
+layout(std430,binding=5) buffer OutputData { uint outputData[]; };
+layout(std430,binding=6) readonly buffer Routes { uint ids[]; };
+layout(push_constant) uniform Params { uint pitch, side, loan, wide; } p;
+shared uint largest, first, scale;
+shared int partial[64];
+
+// One group per 256 floats. Stage input in AeroDot's unused result area.
+// Keep binary32 as bits, including subnormal operands and signed zeros.
+const uint SIGN=0x80000000u, INF=0x7f800000u, ONE=0x800000u;
+uint magnitude(uint x) {
+    uint a=x & ~SIGN;
+    return a>INF ? 0u : a;
+}
+
+// Divide normalized significands with the given biased exponent difference.
+// Only 1/iscale can underflow here, by at most two significand bits.
+uint ratio(uint a, uint b, int e) {
+    if (a<b) { a<<=1; --e; }
+    if (e>=255) return INF;
+    uint q=1u, r=a-b;
+    for (int i=0;i<23+min(e-1,0);++i) {
+        r<<=1;
+        q<<=1;
+        if (r>=b) { r-=b; ++q; }
+    }
+    if (2u*r>b || (2u*r==b && (q&1u)!=0u)) ++q;
+    return (uint(max(e-1,0))<<23)+q;
+}
+
+uint inverseScale(uint a) {
+    if (a==INF || a==0u) return 0u;
+    return ratio(127u<<17, ONE|(a&(ONE-1u)),260-int(a>>23));
+}
+uint stepBits(uint peak, uint s) {
+    if (magnitude(peak)==0u) return 0u;
+    uint sign=(~peak)&SIGN;
+    if (s==INF) return sign;
+    if (s==0u) return sign|INF;
+    return sign|ratio(ONE, ONE|(s&(ONE-1u)),254-int(s>>23));
+}
+uint rounded(uint q, uint tail, uint halfBit) {
+    return q+uint(tail>halfBit || (tail==halfBit && (q&1u)!=0u));
+}
+int quant(uint x, uint signedScale) {
+    uint a=magnitude(x), s=signedScale & ~SIGN;
+    if (a==0u || s==0u || s==INF) return 0;
+    int e=int(a>>23)+int(s>>23)-254;
+    uint m=ONE|(a&(ONE-1u));
+    if (a<ONE) {
+        int shift=23-findMSB(a);
+        m=a<<shift;
+        e+=1-shift;
+    }
+    if (e < -2) return 0;
+    uint hi, lo;
+    umulExtended(m,ONE|(s&(ONE-1u)),hi,lo);
+    // Round the 48-bit product to FP32 first. A fused bias addition
+    // would change values on both sides of half-integer boundaries.
+    uint carry=hi>>15, k=23u+carry;
+    uint p=rounded((hi<<(32u-k))|(lo>>k),lo&((1u<<k)-1u),1u<<(k-1u));
+    uint j=uint(23-e-int(carry));
+    int v=int(rounded(p>>j,p&((1u<<j)-1u),1u<<(j-1u)));
+    return ((x^signedScale)&SIGN)!=0u ? -v : min(v,127);
+}
+
+uint raw(uint i) { return p.side==2u ? io[i] : inputData[i]; }
+void selectScale(uint src, uint dst) {
+    uint peak=raw(src+first);
+    uint s=inverseScale(largest);
+    scale=s|((~peak)&SIGN);
+    io[dst]=stepBits(peak,s);
+}
+void packFour(uint src, uint dst, uint lane) {
+    uint word=0u;
+    int sum=0;
+    for (uint i=0u;i<4u;++i) {
+        int v=quant(raw(src+lane*4u+i),scale);
+        word|=(uint(v)&255u)<<(8u*i);
+        sum+=v;
+    }
+    io[dst+1u+lane]=word;
+    partial[lane]=sum;
+}
+int sum16(uint i) {
+    return partial[i]+partial[i+1u]+partial[i+2u]+partial[i+3u];
+}
+void storeSums(uint dst, uint lane) {
+    // GGML leaves the previous bsums bytes untouched for zero blocks.
+    if (lane<8u) {
+        uint i=lane*8u;
+        io[dst+65u+lane]=(uint(sum16(i))&65535u)|(uint(sum16(i+4u))<<16);
+    }
+}
+// ggml-cpu/vec.h has two different rounding trees on x86. Match the
+// linked CPU implementation before quantizing the down input.
+float sigmoidDenominator(float gate, bool wide) {
+    precise float x = 0.0f - gate;
+    if (x > 90.0f) return uintBitsToFloat(0x7f800000u);
+    if (x < -18.0f) return 1.0f;
+    precise float n = fma(x,uintBitsToFloat(0x3fb8aa3bu),12582912.0f)-12582912.0f;
+    precise float b = fma(-n,uintBitsToFloat(0x35bfbe8eu),fma(-n,uintBitsToFloat(0x3f317200u),x));
+    precise float u = b*b;
+    precise float j = fma(fma(uintBitsToFloat(0x3c072010u),b,uintBitsToFloat(0x3d2b9f17u)),u,
+                          fma(uintBitsToFloat(0x3e2aaf33u),b,uintBitsToFloat(0x3efffedbu)));
+    precise float m = uintBitsToFloat(0x3f7ffff6u);
+    if (n > 128.0f) return uintBitsToFloat(0x7f800000u);
+    precise float k = uintBitsToFloat(uint(127+int(n)-(n>126.0f ? 127 : 0))<<23);
+    precise float e;
+    if (wide) e = fma(j,u,fma(m,b,1.0f))*k;
+    else e = fma(fma(j,u,m*b),k,k);
+    if (n>126.0f) e *= uintBitsToFloat(0x7f000000u);
+    precise float denominator = 1.0f + e;
+    return denominator;
+}
+
+// Vulkan float division need not round to nearest. Divide normalized
+// mantissas with a remainder, including the subnormal result boundary.
+uint divideBits(uint a, uint b) {
+    uint sign = a & SIGN;
+    a &= ~SIGN;
+    if (a==0u || b==INF) return sign;
+    if (b==0x3f800000u) return sign|a;
+    int e = 127+int(a>>23)-int(b>>23);
+    uint x=ONE|(a&(ONE-1u)), y=ONE|(b&(ONE-1u));
+    if (a<ONE) {
+        int shift=23-findMSB(a);
+        x=a<<shift;
+        e+=1-shift;
+    }
+    if (x<y) { x<<=1; --e; }
+    if (e < -23) return sign;
+    if (e == -23) return sign|uint(x>y);
+    return sign|ratio(x,y,e);
+}
+uint swiglu(uint gate, uint up, bool wide) {
+    uint den=floatBitsToUint(sigmoidDenominator(uintBitsToFloat(gate),wide));
+    precise float product=uintBitsToFloat(divideBits(gate,den))*uintBitsToFloat(up);
+    return floatBitsToUint(product);
+}
+
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+
+    uint block=gl_WorkGroupID.x;
+    uint src=256u*block, dst=32u+73u*block;
+    if (p.side==2u) {
+        dst+=2336u;
+        for (uint i=src+4u*lane;i<src+4u*lane+4u;++i)
+            io[39808u+i]=swiglu(io[7040u+i],io[23424u+i],p.wide!=0u);
+        src+=39808u;
+        memoryBarrierBuffer();
+    } else {
+        if (lane==0u) io[block]=ids[(block/8u)*p.pitch+block%8u];
+#ifdef AUDIT
+        for (uint i=src+4u*lane;i<src+4u*lane+4u;++i) io[56192u+i]=inputData[i];
+#endif
+    }
+    if (lane==0u) { largest=0u; first=256u; }
+    barrier();
+    uint best=0u, pos=lane*4u;
+    for (uint i=lane*4u;i<lane*4u+4u;++i) {
+        uint a=magnitude(raw(src+i));
+        if (a>best) { best=a; pos=i; }
+    }
+    atomicMax(largest,best);
+    barrier();
+    if (best==largest) atomicMin(first,pos);
+    barrier();
+    if (lane==0u) selectScale(src,dst);
+    barrier();
+    packFour(src,dst,lane);
+    barrier();
+    storeSums(dst,lane);
+}

@@ -16,3 +16,11 @@ emit("stream_down");
 emit("part", "SIDE", [0, 1]);
 emit("pi_store");
 emit("compose");
+emit("fjord_up");
+
+const fjord = ["pack", "expand", "reduce", "publish"].map(name => {
+    const src = fs.readFileSync(path.join(__dirname, "fjord_" + name + ".comp"), "utf8");
+    const words = glslang.compileGLSL(src, "compute");
+    return "static const U " + name + "[] = {" + words.join(",") + "};";
+});
+fs.writeFileSync(process.argv[3], "#define FJORD_AUDIT 0\n" + fjord.join("\n") + "\n");

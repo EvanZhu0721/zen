@@ -149,7 +149,7 @@ def shader(lookup, down=False, stride=8):
             # Resume after the chosen slot, skipping the newer entries before it.
             advance = wrap(inc(op(130, u, best, first_dynamic)))
             put(inc(count, 2816), expert)
-            put(inc(count, 704), inc(best, -1))
+            put(inc(count, 704), load(inc(best, 2880)))
             more = inc(count)
             emit(body, 249, end)
             emit(body, 248, end)
@@ -159,7 +159,7 @@ def shader(lookup, down=False, stride=8):
             cursor = op(245, u, cursor, block, advance, yes)
             count = op(245, u, count, block, more, yes)
             block = end
-            put(c(768 + k%8 + (k//8)*stride), inc(ready, -1))
+            put(c(768 + k%8 + (k//8)*stride), load(inc(ready, 2880)))
         put(c(25), count)
         put(c(28), count)
         put(c(34), cursor)

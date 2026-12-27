@@ -12,6 +12,7 @@
 #include "ggml-alloc.h"
 #include <chrono>
 #include <future>
+#include <optional>
 #include <immintrin.h>
 #include "ggml-cpu.h"
 #include <algorithm>
@@ -32,7 +33,64 @@ static ggml_backend_buffer_t state_buffer;
 void reset_draft_replay();
 bool placement_changed;
 bool pi_bulk;
+
+#include "llama-memory-hybrid.h"
+
+namespace aerosnap {
+// Private to the scratch build. KV, indexer, cell position and rs_pend
+// still travel through normal sequence I/O. Only recurrent rows live here.
+constexpr llama_state_seq_flags local_rows = 1u << 30;
+static ggml_context * meta;
+static ggml_backend_buffer_t storage;
+static std::vector<ggml_tensor *> live, image;
+static unsigned saves, loads;
+
+static void reserve(llama_context * c, ggml_backend_dev_t dev) {
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(c));
+    if (!hybrid) return;
+    auto * r = hybrid->get_mem_recr();
+    if (!r->rs_replay || r->size != 1 || r->rs_idx.size() != 1) return;
+    auto buft = ggml_backend_dev_buffer_type(dev);
+    size_t bytes = 0;
+    for (auto * group : {&r->r_l, &r->p_l, &r->s_l, &r->spk_l, &r->spv_l, &r->spgb_l}) {
+        for (auto * t : *group) {
+            if (!t) continue;
+            if (!t->buffer || ggml_backend_buffer_get_type(t->buffer) != buft ||
+                !ggml_is_contiguous(t) || ggml_nbytes(t) != t->nb[1]) return;
+            live.push_back(t);
+            bytes += ggml_nbytes(t);
+        }
+    }
+    if (live.empty()) return;
+    meta = ggml_init({live.size()*ggml_tensor_overhead(), nullptr, true});
+    if (!meta) return;
+    for (auto * t : live) image.push_back(ggml_dup_tensor(meta, t));
+    storage = ggml_backend_alloc_ctx_tensors_from_buft(meta, buft);
+    std::fprintf(stderr, "[aerosnap] tensors=%zu bytes=%zu reserved=%zu\n",
+                 live.size(), bytes, storage ? ggml_backend_buffer_get_size(storage) : 0);
+}
+
+static void close() {
+    std::fprintf(stderr, "[aerosnap] saves=%u restores=%u\n", saves, loads);
+    ggml_backend_buffer_free(storage);
+    ggml_free(meta);
+    storage = nullptr;
+    meta = nullptr;
+    live.clear();
+    image.clear();
+}
+}
+
+bool pi_checkpoint_tail;
+void fjord_begin();
+void fjord_end(bool);
+static unsigned long long fjord_us[3], fjord_n[3];
+constexpr int prefill_page = 512;
 void restore_slots();
+void draft_capture(bool);
+uint8_t *draft_backup();
+void lead_start(int);
+void lead_finish(bool);
 void pi_free_slots();
 void release_replay();
 void reserve_nextn(llama_context *);
@@ -74,22 +132,58 @@ bool prepare(llama_model * model, ggml_backend_dev_t gpu) {
         *where[i] = ggml_new_tensor_3d(metadata, type, w->ne[0], w->ne[1], w->ne[2]);
         ggml_set_name(*where[i], w->name);
     }
+    draft_capture(true);
     storage = ggml_backend_alloc_ctx_tensors_from_buft(metadata, ggml_backend_dev_buffer_type(gpu));
+    draft_capture(false);
     if (!storage) return false;
+    // The three contiguous Q4_0 projections share a single GGML buffer.
+    bool contiguous=true;
+    for (int i=0; i<3; ++i) {
+        auto w=*where[i];
+        if (w->buffer!=storage || ggml_nbytes(w)!=(144ull<<20) ||
+            uintptr_t(w->data)-uintptr_t(ggml_backend_buffer_get_base(storage))!=i*(144ull<<20))
+            contiguous=false;
+    }
+    auto backup=contiguous ? draft_backup() : nullptr;
     ggml_backend_buffer_set_usage(storage, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     auto decode = ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float;
     constexpr size_t batch = 4;
-    std::vector<float> scratch(batch<<20);
-    std::vector<uint8_t> packed(batch*(*where[0])->nb[2]);
+    // Four independent CPU batches. Keep every backend call on the loader.
+    constexpr int lanes = 4;
+    constexpr size_t elements = 1u << 20;
+    const size_t stride = (*where[0])->nb[2];
+    std::vector<float> scratch(lanes * elements);
+    std::vector<uint8_t> packed(lanes * batch * stride);
     for (int i=0; i<3; ++i) {
         auto w = original[i];
         auto dst = *where[i];
-        for (int j=0; j<w->ne[2]; j+=batch) {
-            decode(static_cast<const char *>(w->data)+j*w->nb[2], scratch.data(), scratch.size());
-            auto bytes = ggml_quantize_chunk(type, scratch.data(), packed.data(), 0,
-                                             batch*w->ne[1], w->ne[0], nullptr);
-            if (bytes != packed.size()) return false;
-            ggml_backend_tensor_set(dst, packed.data(), j*dst->nb[2], bytes);
+        if (dst->nb[2] != stride) return false;
+        // Declared last so an early return joins all readers before buffer release.
+        std::future<bool> pending[lanes];
+        const int batches = int(w->ne[2] / batch);
+        for (int n=0; n<batches+lanes; ++n) {
+            int slot = n % lanes;
+            auto output = packed.data() + slot * batch * stride;
+            if (n >= lanes) {
+                if (!pending[slot].get()) return false;
+                const size_t at=i*ggml_nbytes(dst)+(n-lanes)*batch*stride;
+                constexpr size_t limit=420ull<<20;
+                if (backup && at<limit)
+                    std::memcpy(backup+at,output,std::min(batch*stride,limit-at));
+                ggml_backend_tensor_set(dst, output, (n-lanes)*batch*stride, batch*stride);
+            }
+            if (n >= batches) continue;
+            auto tmp = scratch.data() + slot * elements;
+            auto src = static_cast<const char *>(w->data) + n*batch*w->nb[2];
+            pending[slot] = std::async(std::launch::async, [=] {
+                for (size_t k=0; k<batch; ++k) {
+                    decode(src + k*w->nb[2], tmp, elements);
+                    auto bytes = ggml_quantize_chunk(type, tmp, output + k*stride, 0,
+                                                     w->ne[1], w->ne[0], nullptr);
+                    if (bytes != stride) return false;
+                }
+                return true;
+            });
         }
     }
     std::fprintf(stderr, "[mtp] proposal experts %.1f MiB\n", 3.*ggml_nbytes(*where[0])/1048576.);
@@ -130,6 +224,93 @@ static bool prepare_gamma(llama_model *m, ggml_backend_dev_t device) {
     return true;
 }
 
+
+
+struct MirrorInput {
+    struct Shard { uintptr_t base; size_t size; HANDLE file; };
+    std::vector<Shard> shards;
+    struct Part {
+        OVERLAPPED io{};
+        size_t skip=0, take=0, offset=0;
+        bool live=false;
+    };
+    static constexpr size_t bytes=4u<<20, depth=3;
+    MirrorInput *peer[2]{}, *owner=nullptr;
+    Part request[depth];
+    char * window=nullptr;
+    size_t payload=0, transferred=0;
+    static inline thread_local MirrorInput * current=nullptr;
+
+    MirrorInput() {
+        current=this;
+        window=static_cast<char *>(VirtualAlloc(nullptr,depth*bytes,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE));
+        for (auto &r:request) r.io.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    }
+    ~MirrorInput() {
+        current=nullptr;
+        for(auto &r:request) if(r.io.hEvent) CloseHandle(r.io.hEvent);
+        for(auto s:shards) CloseHandle(s.file);
+        if(window) VirtualFree(window,0,MEM_RELEASE);
+    }
+
+    bool upload(void *output, const void *src, size_t length) {
+        if(!window || !output) return false;
+        for(auto &r:request) if(!r.io.hEvent) return false;
+        for (auto s:owner ? owner->shards : shards) {
+            const size_t base=reinterpret_cast<uintptr_t>(src)-s.base;
+            if(base>=s.size || length>s.size-base) continue;
+            size_t pos=0, next=0;
+            bool ok=true;
+            // Always drain the outstanding reads, including on failure.
+            auto consume=[&](size_t slot) {
+                auto &r=request[slot];
+                if(!r.live) return;
+                DWORD got=0;
+                if(!GetOverlappedResult(s.file,&r.io,&got,TRUE) || got < r.skip+r.take) ok=false;
+                if(ok) {
+                    std::memcpy(static_cast<char *>(output)+r.offset,window+slot*bytes+r.skip,r.take);
+                    transferred+=got;
+                }
+                r.live=false;
+            };
+            while(pos<length && ok) {
+                size_t slot=next++%depth;
+                consume(slot);
+                if(!ok) break;
+                auto &r=request[slot];
+                r.offset=pos;
+                r.skip=(base+pos)&4095;
+                r.take=std::min(length-pos,bytes-r.skip);
+                DWORD size=DWORD((r.skip+r.take+4095)&~size_t(4095));
+                auto event=r.io.hEvent;
+                r.io={};
+                r.io.hEvent=event;
+                const size_t start=base+pos-r.skip;
+                r.io.Offset=DWORD(start);
+                r.io.OffsetHigh=DWORD(start>>32);
+                if(!ReadFile(s.file,window+slot*bytes,size,nullptr,&r.io) && GetLastError()!=ERROR_IO_PENDING) ok=false;
+                else r.live=true;
+                pos+=r.take;
+            }
+            for(size_t i=0;i<depth;++i) consume(i);
+            if(ok) payload+=length;
+            return ok;
+        }
+        return false;
+    }
+};
+
+void mirror_shard(void * file, const void * base, size_t size) {
+    auto reader = MirrorInput::current;
+    if (!reader) return;
+    HANDLE direct = ReOpenFile(file, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+    if (direct == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "[mirror-io] ReOpenFile error %lu\n", GetLastError());
+        return;
+    }
+    reader->shards.push_back({reinterpret_cast<uintptr_t>(base), size, direct});
+}
+
 void cache_allocate(int il);
 void *cache_data(int il);
 bool cache_init(ggml_backend_dev_t dev);
@@ -148,7 +329,7 @@ struct ExpertMirror {
     ggml_backend_buffer_t alias{};
 
 
-    bool init(llama_layer &l, ggml_backend_dev_t device, int il) {
+    bool allocate(llama_layer &l, ggml_backend_dev_t device, int il) {
         layer = &l;
         host[0] = l.ffn_gate_exps;
         host[1] = l.ffn_up_exps;
@@ -167,14 +348,36 @@ struct ExpertMirror {
         cache_allocate(-1);
         if (!buffer) return false;
         ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        constexpr size_t chunk = 8u << 20;
         for (int i = 0; i < 3; ++i) {
             size_t bytes = ggml_nbytes(host[i]);
             if (bytes != (210ull<<20) || static_cast<char *>(gpu[i]->data) -
                 static_cast<char *>(ggml_backend_buffer_get_base(gpu[i]->buffer)) != i*bytes) return false;
-            for (size_t off = 0; off < bytes; off += chunk)
-                ggml_backend_tensor_set(gpu[i], static_cast<char *>(host[i]->data) + off,
-                                        off, std::min(chunk, bytes - off));
+        }
+        return cache_data(il) != nullptr;
+    }
+
+    static constexpr size_t bytes = 210ull<<20;
+
+    void fill(MirrorInput *input, char *dst, bool *loaded) const {
+        auto io=[&](int i) {
+            auto *lane=i==2 ? input : input->peer[i];
+            return lane->upload(dst+i*bytes,host[i]->data,bytes);
+        };
+        auto a=std::async(std::launch::async,io,0);
+        auto b=std::async(std::launch::async,io,1);
+        loaded[2]=io(2);
+        loaded[0]=a.get();
+        loaded[1]=b.get();
+    }
+
+    bool finish(int il, const bool *loaded) {
+        for (int i = 0; i < 3; ++i) {
+            if (!loaded[i]) {
+                constexpr size_t step=8u<<20;
+                for (size_t off=0;off<bytes;off+=step)
+                    ggml_backend_tensor_set(gpu[i], static_cast<char *>(host[i]->data)+off,
+                                            off,std::min(step,bytes-off));
+            }
         }
         // A single coherent allocation backs CPU prefill and GPU decode.
         auto ptr=static_cast<char *>(cache_data(il));
@@ -189,10 +392,7 @@ struct ExpertMirror {
             if(ggml_backend_tensor_alloc(alias,view,ptr+i*(210ull<<20)) != GGML_STATUS_SUCCESS) return false;
             if(std::memcmp(view->data,old->data,64)) return false;
             host[i]=view;
-            // Only file mappings belonging to these now-unused original weights.
-            MEMORY_BASIC_INFORMATION region{};
-            if (VirtualQuery(old->data,&region,sizeof region) && region.Type==MEM_MAPPED)
-                VirtualUnlock(old->data,ggml_nbytes(old));
+
         }
         return true;
     }
@@ -245,6 +445,10 @@ bool evaluate(ggml_tensor *t, bool ask, void *) {
 }
 }
 
+int fjord_down(const ggml_tensor *w) {
+    for (int l=0;l<14;++l) if (mirrors[l].gpu[2]==w) return l;
+    return -1;
+}
 void pi_read_complete() { hidden_queued = true; }
 void queue_hidden(ggml_backend_t gpu, ggml_tensor * t) {
     size_t offset = draft_width ? (t->ne[1]-1)*t->nb[1] : 0;
@@ -274,11 +478,54 @@ extern "C" __declspec(dllexport) int init(const char *model, const char *libdir)
     mp.n_gpu_layers = -2;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.lazy_mode = LLAMA_LAZY_MODE_ON;
-    auto m = llama_model_load_from_file(model, mp); // pass shard 00001-of-00002
-    if (!m) return 3;
-    for (int i=0;i<31;++i) {
-        if (!mirrors[i].init(m->layers.at(q6_layout::layers[i]), devices[0], i)) return 8;
-        mirrors[i].select(i>=14);
+    llama_model * m;
+    {
+        MirrorInput left,right,input;
+        input.peer[0]=&left;
+        input.peer[1]=&right;
+        left.owner=right.owner=&input;
+        m = llama_model_load_from_file(model, mp); // pass shard 00001-of-00002
+        if (!m) return 3;
+        using Clock = std::chrono::steady_clock;
+        auto start = Clock::now();
+        auto allocate = [&](int i) {
+            return mirrors[i].allocate(m->layers.at(q6_layout::layers[i]), devices[0], i);
+        };
+        if (!allocate(0)) return 8;
+        auto alloc = Clock::now() - start;
+        Clock::duration upload{}, overlap{};
+        int fallback = 0;
+        for (int i=0;i<31;++i) {
+            // Only the caller touches GGML, Vulkan and the thread-local bank selector.
+            // One upload owns all stream windows until get(), even on allocation failure.
+            auto *dst = static_cast<char *>(cache_data(i));
+            bool loaded[3];
+            Clock::time_point begin, end;
+            auto pending = std::async(std::launch::async, [&] {
+                begin = Clock::now();
+                mirrors[i].fill(&input, dst, loaded);
+                end = Clock::now();
+            });
+            auto before = Clock::now();
+            bool ok = i == 30 || allocate(i+1);
+            auto after = Clock::now();
+            pending.get();
+            if (!ok || !mirrors[i].finish(i, loaded)) return 8;
+            mirrors[i].select(i>=14);
+            fallback += std::count(loaded, loaded+3, false);
+            upload += end - begin;
+            if (i < 30) {
+                alloc += after - before;
+                overlap += std::max(Clock::duration::zero(),
+                                    std::min(end, after) - std::max(begin, before));
+            }
+        }
+        auto ms = [](Clock::duration dt) { return std::chrono::duration<double,std::milli>(dt).count(); };
+        std::fprintf(stderr, "[cirrusload] wall_ms=%.1f alloc_ms=%.1f upload_ms=%.1f overlap_ms=%.1f fallback=%d\n",
+                     ms(Clock::now()-start), ms(alloc), ms(upload), ms(overlap), fallback);
+        std::fprintf(stderr, "[mirror-io] payload %zu read %zu bytes\n",
+                     input.payload+left.payload+right.payload,
+                     input.transferred+left.transferred+right.transferred);
     }
     std::fprintf(stderr,"[alias] all expert mirrors shared with CPU prefill\n");
     if (!proposal_weights::prepare(m, devices[0])) return 8;
@@ -286,22 +533,11 @@ extern "C" __declspec(dllexport) int init(const char *model, const char *libdir)
     ahead::model=m;
     auto ple = m->get_tensor("per_layer_token_embd.weight");
     if (ple && ggml_backend_buffer_is_host(ple->buffer)) {
-        using clock = std::chrono::steady_clock;
-        auto start = clock::now();
-        const size_t count = ggml_nbytes(ple);
-        const size_t step = 256ull << 20;
-        auto base = static_cast<const unsigned char *>(ple->data);
-        for (size_t off=0; off<count; off+=step) {
-            size_t length = std::min(step, count-off);
-            llama_prefetch({{base+off,length}});
-        }
-        // Retain the native batched per-row prefetch in case memory is tight.
         m->can_prefetch.insert(ple);
-        fprintf(stderr,"[warm] PLE %.1f MiB prefetch %.3f s\n",count/1048576.,
-                std::chrono::duration<double>(clock::now()-start).count());
     }
     auto cp = llama_context_default_params();
     cp.n_ctx = 4096;
+    cp.n_ubatch = 3*prefill_page;
     cp.swa_full = false;
     cp.n_outputs_max = cp.n_outputs_max_per_seq = 9;
     cp.n_rs_seq = 3;
@@ -342,6 +578,10 @@ extern "C" __declspec(dllexport) int init(const char *model, const char *libdir)
     size_t avail,total;
     ggml_backend_dev_memory(devices[0],&avail,&total);
     std::fprintf(stderr,"[mtp] reserved before slots, free %.2f MiB\n",avail/1048576.);
+    // Both arms pay the same reservation before expert budgeting.
+    const char * cache_mode = std::getenv("Q6_PI_CACHE");
+    if (!cache_mode || std::strcmp(cache_mode, "0"))
+        aerosnap::reserve(ctx, devices[0]);
     if (!cache_init(devices[0])) return 10;
     size_t free_bytes=0,total_bytes=0;
     ggml_backend_dev_memory(devices[0], &free_bytes, &total_bytes);
@@ -424,6 +664,7 @@ extern "C" __declspec(dllexport) void close_pool() {
     ahead::close();
     warm::close();
     release_replay();
+    aerosnap::close();
     pi_free_slots();
     ggml_backend_buffer_free(pi_read_buffer);
     ggml_backend_buffer_free(state_buffer);
@@ -431,6 +672,8 @@ extern "C" __declspec(dllexport) void close_pool() {
     ggml_backend_buffer_free(gamma_buffer);
     ggml_free(gamma_meta);
     proposal_weights::close();
+    for(int a=0;a<3;++a) if(fjord_n[a])
+        std::fprintf(stderr,"[fjord] arm=%d tails=%llu tail_us=%llu\n",a,fjord_n[a],fjord_us[a]);
     cache_close();
     for (auto &mirror : mirrors) {
         for (int k=0;k<3;++k) mirror.host[k]=mirror.original[k];
@@ -473,15 +716,36 @@ extern "C" __declspec(dllexport) const float *forward(const int32_t *ids, int n,
     states.resize(size_t(n+1)*8192);
     if (reset) std::fill_n(states.data(),8192,0.f);
     size_t offset=8192;
-    // The last four rows use host projections. Their command buffers have no
-    // cache bindings. Join here even if the tail failed, before leaving forward.
+    // The tail bypasses the loan bank. Join its restore even on failure.
+    // A failure between consecutive bulks must not leak overwritten
+    // proposal weights to a later call. Normal completion keeps the original
+    // async restore and its future joins before the next draft.
+    struct PendingPages {
+        bool dirty=false;
+        ~PendingPages() {
+            if (dirty) {
+                ::llama_synchronize(ctx);
+                restore_slots();
+                pi_bulk=false;
+            }
+        }
+    } pages;
     std::future<void> restoring;
     if (n > 1 && !verify_pair && compact_compute && !switch_compute(false)) return nullptr;
     while (n) {
-        int count = std::min(n, int(llama_n_ubatch(ctx)));
+        int count = std::min(n, prefill_page);
         // Match the completion server checkpoint boundaries for hybrid models.
-        if (split) for (int tail : {4 + int(llama_n_ubatch(ctx)), 4}) {
+        if (split) for (int tail : {4 + prefill_page, 4}) {
             if (n > tail) count = std::min(count, n - tail);
+        }
+        if (true && split && n > prefill_page+4) {
+            const int span = n-4;
+            const int left = 1+(span-1)%prefill_page;
+            if ((span<=2*prefill_page || (span<=3*prefill_page && !pos)) && left > 8 && pos+span < 2048) {
+                count = span;
+            } else if (n-count >= 2*prefill_page+4 && pos+2*prefill_page < 2048) {
+                count = 2*prefill_page;
+            }
         }
         llama_batch_ext_clear(batch);
         for (int i = 0; i < count; ++i, ++pos) {
@@ -493,10 +757,38 @@ extern "C" __declspec(dllexport) const float *forward(const int32_t *ids, int n,
         hidden_queued = false;
         replay_decode = (verify_pair || (count == 1 && n == 1));
         pi_bulk = count > 8;
+        if (pi_bulk) pages.dirty=true;
         cache_step(verify_width<=8 && decoding && (count==1 || verify_pair),verify_pair);
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) return nullptr;
+        if (pi_bulk) lead_start(count);
+        pi_checkpoint_tail = split && !decoding && offset > 8192 &&
+                             n == count && count == 4 && verify_width == 4 && verify_limit == 4;
+        const int fjord_arm=pi_checkpoint_tail ? (int(bool(true))) : -1;
+        const bool resident=pi_checkpoint_tail && (true);
+        std::chrono::steady_clock::time_point fjord_start;
+        if (fjord_arm>=0) fjord_start=std::chrono::steady_clock::now();
+        if (resident) {
+            select_path(true);
+            fjord_begin();
+        }
+        const int tail_rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+        if (resident) {
+            select_path(false);
+            if (tail_rc) fjord_end(false);
+        }
+        pi_checkpoint_tail = false;
+        if (tail_rc) {
+            if (pi_bulk) lead_finish(false);
+            return nullptr;
+        }
         if(!ahead::decode) ahead::pending=false;
         llama_synchronize(ctx);
+        if (resident) fjord_end(true);
+        if (fjord_arm>=0) {
+            fjord_us[fjord_arm]+=std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now()-fjord_start).count();
+            ++fjord_n[fjord_arm];
+        }
+        if (pi_bulk) lead_finish(true);
         if (pi_bulk && n-count<=8) {
             if (split && !decoding && n-count==4) {
                 restoring=std::async(std::launch::async,[]() {
@@ -504,6 +796,7 @@ extern "C" __declspec(dllexport) const float *forward(const int32_t *ids, int n,
                     _mm_sfence();
                 });
             } else restore_slots();
+            pages.dirty=false;
         }
         pi_bulk = false;
         auto h=llama_get_embeddings_nextn(ctx);
@@ -528,6 +821,35 @@ extern "C" __declspec(dllexport) int reject_last() {
 }
 
 // Row t consumes token t and the preceding trunk residual (zero at BOS).
+// Scoped to one page. set_inputs consumes the view synchronously.
+static thread_local float * prime_rows;
+static thread_local size_t prime_count;
+bool pi_prime_active() { return prime_rows != nullptr; }
+
+struct PrimePage {
+    PrimePage(float * rows, size_t count) {
+        prime_rows = rows;
+        prime_count = count;
+    }
+    ~PrimePage() { prime_rows = nullptr; prime_count = 0; }
+};
+
+float * pi_prime_input(const std::vector<int32_t> & idx, std::vector<float> & packed) {
+    GGML_ASSERT(prime_rows && !idx.empty());
+    constexpr size_t width = 8192;
+    bool linear = true;
+    for (size_t i = 0; i < idx.size(); ++i) {
+        GGML_ASSERT(size_t(idx[i]) < prime_count);
+        linear &= size_t(idx[i]) == size_t(idx[0]) + i;
+    }
+    if (linear) return prime_rows + size_t(idx[0])*width;
+    // Preserve the allocator's order even if a future splitter permutes rows.
+    packed.resize(idx.size()*width);
+    for (size_t i = 0; i < idx.size(); ++i)
+        std::memcpy(packed.data()+i*width, prime_rows+size_t(idx[i])*width, width*sizeof(float));
+    return packed.data();
+}
+
 static bool filling_draft;
 bool pi_prompt_tail = false;
 extern "C" __declspec(dllexport) const float *draft(const int32_t *ids,int n,bool reset) {
@@ -564,12 +886,14 @@ extern "C" __declspec(dllexport) const float *draft(const int32_t *ids,int n,boo
     captured=false;
     while(n) {
         int k=std::min(n,filling_draft ? 256 : 255);
+        // A single token without state means recursive MTP. Keep that distinction.
+        float * page = filling_draft && k > 1 && (true) ? states.data()+base : nullptr;
         llama_batch_ext_clear(draft_batch);
         for(int i=0;i<k;++i,++pos,base+=8192) {
             llama_pos p=pos;
             if(llama_batch_ext_add_token(draft_batch,0,*ids++)!=i ||
                !llama_batch_ext_set_pos(draft_batch,i,&p) ||
-               !llama_batch_ext_set_embd_state(draft_batch,i,{states.data()+base,1,8192})) return nullptr;
+               (!page && !llama_batch_ext_set_embd_state(draft_batch,i,{states.data()+base,1,8192}))) return nullptr;
         }
         if(!llama_batch_ext_set_output_logits(draft_batch,k-1,true)) return nullptr;
         captured=false;
@@ -578,6 +902,8 @@ extern "C" __declspec(dllexport) const float *draft(const int32_t *ids,int n,boo
         if (filling_draft) draft_width = 0;
         replay_decode = draft_width != 0;
         pi_prompt_tail = filling_draft && k < 256;
+        std::optional<PrimePage> view;
+        if (page) view.emplace(page, k);
         int rc=llama_process(draft_ctx,LLAMA_PROCESS_TYPE_DECODE,draft_batch);
         pi_prompt_tail = false;
         replay_decode=false;
@@ -683,21 +1009,39 @@ int length(llama_context * c) {
     return llama_memory_seq_pos_max(llama_get_memory(c), 0) + 1;
 }
 
+struct Snapshot;
+extern Snapshot main_state;
 struct Snapshot {
+    llama_state_seq_flags flags = 0;
     std::unique_ptr<uint8_t[]> data;
     size_t used = 0, capacity = 0;
 
     bool save(llama_context * c) {
-        used = llama_state_seq_get_size(c, 0);
+        flags = this == &main_state && aerosnap::storage && (true)
+              ? aerosnap::local_rows : 0;
+        used = llama_state_seq_get_size_ext(c, 0, flags);
         if (used > capacity) {
             // Output-only bytes. No copying or clearing of the previous checkpoint.
             capacity = (used + 33554431) & ~size_t(33554431);
             data.reset(new uint8_t[capacity]);
         }
-        return used && llama_state_seq_get_data(c, data.get(), used, 0) == used;
+        if (!used || llama_state_seq_get_data_ext(c, data.get(), used, 0, flags) != used) return false;
+        if (flags) {
+            using namespace aerosnap;
+            ggml_backend_tensor_copy_n(live.data(), image.data(), live.size());
+            ++saves;
+        }
+        return true;
     }
     bool restore(llama_context * c, int n) {
-        return used && llama_state_seq_set_data(c, data.get(), used, 0) == used && length(c) == n;
+        if (!used || llama_state_seq_set_data_ext(c, data.get(), used, 0, flags) != used ||
+            length(c) != n) return false;
+        if (flags) {
+            using namespace aerosnap;
+            ggml_backend_tensor_copy_n(image.data(), live.data(), live.size());
+            ++loads;
+        }
+        return true;
     }
 } main_state, draft_state;
 
@@ -762,7 +1106,7 @@ struct PiCheckpoint {
 } small, large;
 
 const float * branch(const int32_t * ids, int n, bool mode) {
-    if (!ctx || !ids || width != 4 || n <= int(llama_n_ubatch(ctx)))
+    if (!ctx || !ids || width != 4 || n <= prefill_page)
         return forward(ids, n, true, mode);
     if (n > int(llama_n_ctx(ctx))) return nullptr;
 
@@ -788,7 +1132,7 @@ const float * branch(const int32_t * ids, int n, bool mode) {
         }
         return h;
     };
-    const int page = int(llama_n_ubatch(ctx));
+    const int page = prefill_page;
     const int low = page*3/8;
     const int high = page+page/2;
     if (cursor < low) {
@@ -856,7 +1200,7 @@ extern "C" __declspec(dllexport) const float * pi_forward(const int32_t * ids, i
     draft_start = reused ? length(draft_ctx) : 0;
     prompt = n;
     int fresh = n-reused;
-    const int append_limit = width == 4 ? 127 : 256;
+    const int append_limit = width == 4 ? (true ? 47 : 127) : 256;
     const float * result = !fresh ? output :
         !reused ? forward(ids, n, true, split) :
         fresh <= append_limit ? append(ids+reused, fresh) :
@@ -913,6 +1257,7 @@ extern "C" __declspec(dllexport) void pi_clear() {
     complete = saved = tool_reply = false;
     prompt = reused = draft_start = anchor = rounds = 0;
     small = {}; large = {};
+    main_state.flags=0;
     main_state.used=0;
     draft_state.used=0;
     width = 2;
