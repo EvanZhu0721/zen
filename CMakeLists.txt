@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(zen LANGUAGES CXX)
 if(NOT MINGW OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "Cove requires 64-bit MinGW-w64 on Windows")
+    message(FATAL_ERROR "Zen requires 64-bit MinGW-w64 on Windows")
 endif()
 
 # Use the pinned upstream source list and model unity builds. Replace only
@@ -21,9 +21,13 @@ list(FILTER units EXCLUDE REGEX "(^|/)(llama-context|llama-memory-recurrent|llam
 set_property(TARGET llama PROPERTY SOURCES "${units}")
 
 set(gen "${CMAKE_BINARY_DIR}/generated")
+set(trunk "${CMAKE_SOURCE_DIR}/native/trunk.cpp")
+if(ZEN_SWELL)
+    set(trunk "${gen}/trunk.cpp")
+endif()
 set(added "${gen}/llama-context.cpp" "${gen}/llama-memory-recurrent.cpp"
           "${gen}/llama-mmap.cpp" "${gen}/llama-graph.cpp"
-          "${gen}/qwen4exp.cpp" "${gen}/schedule.cpp" "${CMAKE_SOURCE_DIR}/native/trunk.cpp")
+          "${gen}/qwen4exp.cpp" "${gen}/schedule.cpp" "${trunk}")
 target_sources(llama PRIVATE ${added})
 set_source_files_properties(${added} TARGET_DIRECTORY llama PROPERTIES
     SKIP_UNITY_BUILD_INCLUSION ON COMPILE_OPTIONS "-O3")

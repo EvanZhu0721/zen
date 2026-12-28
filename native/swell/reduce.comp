@@ -1,0 +1,34 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer Experts { vec4 x[]; };
+layout(binding = 1, std430) readonly buffer Router  { vec4 w[]; };
+#ifdef SHARED_EXPERT
+layout(binding = 2, std430) readonly buffer SharedFFN { vec4 ffn[]; };
+layout(binding = 3, std430) readonly buffer Sigmoid { float gate[]; };
+layout(binding = 4, std430) writeonly buffer Output { vec4 y[]; };
+#else
+layout(binding = 2, std430) writeonly buffer Output { vec4 y[]; };
+#endif
+layout(push_constant) uniform Params { uint row; };
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint i = gl_GlobalInvocationID.x;
+    uint base = t * 8 * row + i;
+    vec4 a = w[2*t], b = w[2*t + 1];
+    // Match multi_add.comp including its initial +0. Round each MUL separately.
+    precise vec4 s = vec4(0.0);
+    s += x[base + 0*512] * a.x;
+    s += x[base + 1*512] * a.y;
+    s += x[base + 2*512] * a.z;
+    s += x[base + 3*512] * a.w;
+    s += x[base + 4*512] * b.x;
+    s += x[base + 5*512] * b.y;
+    s += x[base + 6*512] * b.z;
+    s += x[base + 7*512] * b.w;
+    uint j = t * row + i;
+#ifdef SHARED_EXPERT
+    s += gate[t] * ffn[j];
+#endif
+    y[j] = s;
+}

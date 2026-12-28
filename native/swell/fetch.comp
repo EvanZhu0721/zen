@@ -1,0 +1,32 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) writeonly buffer Page { uvec4 page[]; };
+layout(std430,binding=2) readonly buffer Map { uint meta[]; };
+layout(std430,binding=3) buffer Scratch { uint io[]; };
+layout(std430,binding=6) readonly buffer Routes { uint ids[]; };
+layout(std430,binding=7) readonly buffer Mirror { uvec4 src[]; };
+layout(push_constant) uniform Params { uint pitch, side, loan, wide; } p;
+
+uint expert(uint r) { return ids[(r/8u)*p.pitch+r%8u]; }
+void main() {
+    // Independent of pack. A cold expert belongs to its first actual row/lane.
+    if (gl_NumWorkGroups.y==1u) {
+        uint r=gl_LocalInvocationIndex;
+        if (r>=32u) return;
+        uint id=expert(r), first=0u;
+        while (first<r && expert(first)!=id) ++first;
+        io[56192u+r]=first;
+        return;
+    }
+    uint r=gl_WorkGroupID.y, id=io[r];
+    if (id>=256u || io[56192u+r]!=r) return;
+    if (p.loan==0u && meta[65u+id]!=0u) return;
+    uint side=gl_NumWorkGroups.z==1u ? 2u : gl_WorkGroupID.z;
+    uint a=(side*256u+id)*53760u, b=(side*32u+r)*53760u;
+    uint step=gl_NumWorkGroups.x*64u;
+    for (uint i=gl_GlobalInvocationID.x;i<53760u;i+=2u*step) {
+        uvec4 x=src[a+i], y=src[a+i+step];
+        page[b+i]=x;
+        page[b+i+step]=y;
+    }
+}

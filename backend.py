@@ -11,7 +11,24 @@ import numpy as np
 import pyopencl as cl
 import weights
 
+from build import build_dir
+
 lib = Path(os.environ["Q6_LLAMA"])
+profile = os.environ.get("ZEN_PROFILE", "cove")
+build = build_dir(profile)
+plugins = lib
+if profile == "swell":
+    plugins = build / "plugins"
+    # A background launcher can leave the PLE reader limited to one I/O at a time.
+    priority = c.c_uint()
+    process = c.c_void_p(-1)
+    nt = c.windll.ntdll
+    if not nt.NtQueryInformationProcess(process, 33, c.byref(priority), 4, None) and priority.value < 2:
+        priority.value = 2  # ProcessIoPriority, normal
+        status = nt.NtSetInformationProcess(process, 33, c.byref(priority), 4)
+        if status:
+            print(f"Could not restore normal I/O priority ({status})", file=sys.stderr)
+
 ROOT = Path(__file__).resolve().parent
 device = next((d for p in cl.get_platforms() for d in p.get_devices()
                if d.name == "gfx1100" and "7900 XTX" in d.board_name_amd), None)
@@ -22,7 +39,7 @@ ctx = cl.Context([device])
 queue = cl.CommandQueue(ctx)
 os.environ.update(ZEN_CURRENT_GRAPH="1", ZEN_COPY_EDGES="1", ZEN_SDMA="1")
 loader = os.add_dll_directory(str(lib))
-trunk = c.CDLL(str(ROOT / "build/trunk.dll"))
+trunk = c.CDLL(str(build / "trunk.dll"))
 trunk.pi_pack.argtypes = [c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p]
 trunk.pi_pack.restype = None
 program = cl.Program(ctx, (ROOT / "native/head.cl").read_text(encoding="utf8")).build()
@@ -54,13 +71,13 @@ del mapped, raw, data, scales, high, stage
 
 trunk.forward.argtypes = [c.c_void_p, c.c_int, c.c_bool, c.c_bool]
 trunk.forward.restype = c.POINTER(c.c_float)
-layer = ROOT / "build/layer"
+layer = build / "layer"
 layer.mkdir(exist_ok=True)
 name = "VK_LAYER_Q6_replay"
 (layer / "replay.json").write_text(json.dumps({
     "file_format_version": "1.1.0",
     "layer": {"name": name, "type": "GLOBAL",
-              "library_path": str(ROOT / "build/trunk.dll"),
+              "library_path": str(build / "trunk.dll"),
               "api_version": "1.3.0", "implementation_version": "1",
               "description": "Q6 local compute command reuse"}
 }), encoding="utf8")
@@ -70,7 +87,7 @@ previous = {k: os.environ.get(k) for k in keys}
 try:
     for k, v in keys.items():
         os.environ[k] = v + (os.pathsep + previous[k] if previous[k] else "")
-    code = trunk.init(os.fsencode(os.environ["Q6_GGUF"]), os.fsencode(lib))
+    code = trunk.init(os.fsencode(os.environ["Q6_GGUF"]), os.fsencode(plugins))
 finally:
     for k, v in previous.items():
         if v is None:

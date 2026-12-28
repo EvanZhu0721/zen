@@ -1,0 +1,32 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer QKV { float x[]; };
+layout(binding = 1, std430) readonly buffer Weights { vec4 kernel[]; };
+layout(binding = 2, std430) readonly buffer History { float hist[]; };
+layout(binding = 3, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint stride; };
+
+float conv(vec4 input4, vec4 w) {
+    float sum = dot(input4, w);
+    return sum / (1.0f + exp(-sum));
+}
+
+void main() {
+    const uint C = 8192u;
+    uint c = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y * 4u;
+    uint i = t * stride + c;
+    vec3 prev;
+    if (t == 0u) {
+        prev = vec3(hist[c], hist[C+c], hist[2*C+c]);
+    } else {
+        prev = vec3(x[i-3*stride], x[i-2*stride], x[i-stride]);
+    }
+    vec4 cur = vec4(x[i], x[i+stride], x[i+2*stride], x[i+3*stride]);
+    vec4 w = kernel[c];
+    uint o = t * C + c;
+    y[o]     = conv(vec4(prev, cur.x), w);
+    y[o+C]   = conv(vec4(prev.yz, cur.xy), w);
+    y[o+2*C] = conv(vec4(prev.z, cur.xyz), w);
+    y[o+3*C] = conv(cur, w);
+}

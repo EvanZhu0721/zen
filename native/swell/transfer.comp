@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=1) writeonly buffer Slots { uvec4 hot[]; };
+layout(std430,binding=2) readonly buffer Meta { uint move[]; };
+layout(std430,binding=3) readonly buffer Page { uvec4 cold[]; };
+void main() {
+    const uint map=move[3072u+gl_WorkGroupID.y];
+    const uint src=(map>>8u)*53760u;
+    const uint dst=(map&255u)*53760u;
+    const uint step=gl_NumWorkGroups.x*64u;
+    for(uint j=gl_GlobalInvocationID.x;j<53760u;j+=4u*step) {
+        uvec4 a=cold[src+j],b=cold[src+j+step],c=cold[src+j+step*2u],d=cold[src+j+step*3u];
+        hot[dst+j]=a; hot[dst+j+step]=b; hot[dst+j+step*2u]=c; hot[dst+j+step*3u]=d;
+    }
+}

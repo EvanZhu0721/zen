@@ -14,7 +14,11 @@ REV = "88405c1afe4557e6e90e078650d94d61a3a568aa"
 DLLS = ("ggml.dll", "ggml-base.dll", "ggml-cpu-zen4.dll", "ggml-vulkan.dll", "libomp.dll")
 
 
-def prepare(src, gen, glslang):
+def build_dir(profile):
+    return ROOT / "build/swell" if profile == "swell" else ROOT / "build"
+
+
+def prepare(src, gen, glslang, profile="cove"):
     from native.kernels import write_header
 
     gen.mkdir(parents=True, exist_ok=True)
@@ -28,13 +32,16 @@ def prepare(src, gen, glslang):
                    cwd=gen, env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(gen.parent)), check=True)
     write_header(gen / "kernels.inc")
     with (gen / "many.inc").open("wb") as out:
-        subprocess.run(["node", NATIVE / "shaders.cjs", glslang, gen / "fjord.inc"], stdout=out, check=True)
+        subprocess.run(["node", NATIVE / "shaders.cjs", glslang, gen / "fjord.inc", profile],
+                       stdout=out, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", required=True, type=Path, help="llama.cpp b13171 Git checkout")
     parser.add_argument("--runtime", required=True, type=Path, help="b13171 Windows Vulkan DLL directory")
+    parser.add_argument("--profile", choices=("cove", "swell"), default="cove")
+    parser.add_argument("--glslc", type=Path, default=shutil.which("glslc"), help="Swell Vulkan compiler")
     parser.add_argument("--glslang", type=Path, default=ROOT / "node_modules/@webgpu/glslang")
     parser.add_argument("-j", type=int, default=4, help="parallel compiler jobs")
     parser.add_argument("--prepare-only", action="store_true", help="stop before CMake")
@@ -48,13 +55,25 @@ def main():
     for file in [runtime / name for name in DLLS] + [args.glslang / "package.json"]:
         if not file.is_file():
             parser.error(f"missing {file}")
-    build = ROOT / "build"
-    prepare(src, build / "generated", args.glslang.resolve())
+    build = build_dir(args.profile)
+    swell = args.profile == "swell"
+    if swell:
+        from native.swell import build as vk
+        if not args.glslc or not args.glslc.is_file():
+            parser.error("Swell requires glslc on PATH or --glslc")
+        if not args.prepare_only and not shutil.which("cl"):
+            parser.error("Swell requires an x64 Visual Studio Native Tools prompt")
+    prepare(src, build / "generated", args.glslang.resolve(), args.profile)
+    if swell:
+        vk.prepare(src, build, args.glslc.resolve())
     if args.prepare_only:
         return
     if sys.platform != "win32":
         parser.error("native build requires Windows x64")
+    if swell:
+        vk.build_plugin(build, runtime, args.glslc.resolve(), args.j)
     subprocess.run(["cmake", "-G", "Ninja", "-S", ROOT, "-B", build,
+                    "-DCMAKE_CXX_COMPILER=g++", f"-DZEN_SWELL={'ON' if swell else 'OFF'}",
                     "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG",
                     f"-DLLAMA_SRC={src.as_posix()}", f"-DRUNTIME={runtime.as_posix()}"], check=True)
     subprocess.run(["cmake", "--build", build, "--parallel", str(args.j)], check=True)

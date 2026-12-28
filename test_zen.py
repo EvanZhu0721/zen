@@ -16,7 +16,29 @@ from native.kernels import shader
 from policy import choose
 from proposals import ScribeCopies
 import weights
-from zen import reply
+from zen import prefill, reply
+
+
+class PrefillTests(unittest.TestCase):
+    def test_fresh_forward_timing(self):
+        def encode(text, size, ids, capacity):
+            ids[2559] = 9
+            return 2600
+
+        def forward(ids, reset):
+            self.assertTrue(reset)
+            self.assertEqual((len(ids), ids[-1]), (2560, 9))
+
+        trunk = SimpleNamespace(pi_encode=encode, pi_finish=lambda _: 0)
+        b = SimpleNamespace(trunk=trunk, forward=forward, project=lambda *_: 23)
+        ticks = [t for ms in [900] + [640] * 7 for t in (0, ms*10**6, (ms+1)*10**6)]
+        with patch("time.perf_counter_ns", side_effect=ticks), redirect_stdout(StringIO()) as output:
+            prefill(b, b"x"*2600)
+        self.assertIn("warm median tokens=2560 forward_ms=640.00 tok/s=4000.0 first_token_ms=641.00",
+                      output.getvalue())
+        trunk.pi_finish = lambda _: 1
+        with self.assertRaisesRegex(RuntimeError, "prefix reuse"):
+            prefill(b, b"x"*2600)
 
 
 class PolicyTests(unittest.TestCase):

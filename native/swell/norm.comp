@@ -1,0 +1,69 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 512) in;
+layout(binding = 0, std430) readonly buffer X { float x[]; };
+layout(binding = 1, std430) readonly buffer R { float residual[]; };
+layout(binding = 2, std430) readonly buffer P { float post[]; };
+layout(binding = 3, std430) readonly buffer W { float gamma[]; };
+layout(binding = 4, std430) writeonly buffer H { float combined[]; };
+layout(binding = 5, std430) writeonly buffer Y { float normalized[]; };
+layout(push_constant) uniform Params {
+    uint ncols, stride, gate;
+    float scale_in, scale_out, eps;
+};
+
+shared float post_s;
+shared float sumsh[16];
+
+void main() {
+    // Match the RMS grid. Each group owns exactly one stream of one token.
+    const uint row = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = (t * 4 + row) * 2048;
+
+    // Keep the same shared FP32 boundary as dsv4_hc_post.comp. In particular
+    // the driver cannot fold the output scale into the product with x.
+    if (tid == 0) {
+        float p = post[t * stride + row];
+        post_s = gate != 0 ? (1.0f / (1.0f + exp(-(p * scale_in)))) * scale_out : p;
+    }
+    barrier();
+
+    float values[4];
+    precise float sum = 0.0f;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        uint col = tid + j * 512;
+        // Preserve the original fused residual and the separate RMS partials.
+        precise float result = fma(x[t * 2048 + col], post_s, residual[base + col]);
+        combined[base + col] = result;
+        values[j] = result;
+        sum += result * result;
+    }
+
+    // Keep the control flow of rms_norm_f32_subgroup, BLOCK_SIZE=512,
+    // num_blocks=4. Wave32/64 take the second branch (16/8 partials).
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) sumsh[gl_SubgroupID] = sum;
+    barrier();
+    sum = 0.0f;
+    if (gl_NumSubgroups <= 4) {
+        [[unroll]] for (uint i = 0; i < gl_NumSubgroups; ++i) {
+            sum += sumsh[i];
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            sum += sumsh[i];
+        }
+        sum = subgroupAdd(sum);
+    }
+    const float mean = sum / float(ncols);
+    const float scale = inversesqrt(mean + eps);
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        uint col = tid + j * 512;
+        normalized[base + col] = scale * values[j] * gamma[row * 2048 + col];
+    }
+}
