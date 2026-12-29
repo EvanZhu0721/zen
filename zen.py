@@ -52,14 +52,20 @@ def render_template(model):
     return env.from_string(text)
 
 
+class PromptTooLong(ValueError):
+    """The rendered prompt leaves no room to generate a reply."""
+
+
 def reply(b, template, messages, limit, stats):
     model = b.trunk
     prompt = template.render(messages=messages, tools=None, enable_thinking=False,
                              add_generation_prompt=True).encode()
     ids = (ct.c_int32 * b.window)()
     n = model.pi_encode(prompt, len(prompt), ids, b.window)
-    if not 0 < n < b.window:
-        raise ValueError(f"Prompt uses {abs(n)} tokens. Start a new chat within {b.window} tokens.")
+    if n < 0 or n >= b.window:
+        raise PromptTooLong(f"Prompt uses {abs(n)} tokens. Shorten the message or start a new chat within {b.window} tokens.")
+    if n == 0:
+        raise ValueError("Empty tokenized prompt")
     history = []
     buf = ct.create_string_buffer(4096)
     decode = codecs.getincrementaldecoder("utf8")("replace").decode
@@ -120,7 +126,7 @@ def context_size(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", action="version", version="Zen 0.1.0 (Pier)")
+    parser.add_argument("--version", action="version", version="Zen 0.1.1 (Pier)")
     parser.add_argument("--runtime", type=Path, required=True, help="b13171 Windows Vulkan DLL directory")
     parser.add_argument("--model", type=Path, required=True, help="first UD-Q6_K_XL GGUF shard")
     parser.add_argument("--profile", choices=("cove", "swell"), default="cove")
@@ -200,23 +206,39 @@ def main():
         prefill(backend, args.prefill.read_bytes())
         return
     chat = render_template(backend.trunk)
+    if args.prompt is not None:
+        if args.prompt:
+            reply(backend, chat, [{"role": "user", "content": args.prompt}], args.max_tokens, args.stats)
+        return
     messages = []
     while True:
         try:
-            text = args.prompt if args.prompt is not None else input("> ")
-        except EOFError:
+            text = input("> ")
+        except (EOFError, KeyboardInterrupt):
             return
         if not text:
             return
-        messages.append({"role": "user", "content": text})
-        answer = reply(backend, chat, messages, args.max_tokens, args.stats)
-        if args.prompt is not None:
-            return
-        messages.append({"role": "assistant", "content": answer})
+        turn = {"role": "user", "content": text}
+        position = backend.sampler.position if backend.sampler else 0
+        try:
+            answer = reply(backend, chat, messages + [turn], args.max_tokens, args.stats)
+        except PromptTooLong as exc:
+            print(exc, file=sys.stderr)
+            continue
+        except KeyboardInterrupt:
+            backend.queue.finish()
+            backend.trunk.pi_clear()
+            if backend.sampler:
+                backend.sampler.position = backend.sampler.draft_position = position
+            print("\nTurn cancelled. Previous messages kept.", file=sys.stderr)
+            continue
+        messages.extend((turn, {"role": "assistant", "content": answer}))
 
 
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
     except (OSError, ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from None

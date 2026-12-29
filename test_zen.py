@@ -14,7 +14,7 @@ from build import NATIVE
 from chain import LONG_WINDOW, WINDOW, generate
 from native.kernels import shader
 from policy import DraftBudget, allow_eight, choose
-from proposals import ScribeCopies
+from proposals import LeapCopies, ScribeCopies
 import weights
 from zen import main, prefill, reply
 
@@ -196,7 +196,78 @@ class ScriptedBackend:
         return True
 
 
+class ChatTests(unittest.TestCase):
+    def test_retry_after_oversized_turn(self):
+        import os
+        seen = []
+        b = ScriptedBackend([])
+        b.sampler = None
+        b.pi_finish = lambda tools: 0
+        b.pi_piece = lambda *args: 0
+        b.pi_encode = lambda raw, n, ids, cap: -n if n > cap else n
+
+        def render(messages, **kw):
+            seen.append([m["content"] for m in messages])
+            return "".join(seen[-1])
+
+        long = "x" * WINDOW
+        args = ["zen.py", "--model", "m", "--runtime", "r"]
+        with patch("zen.check"), patch.dict(os.environ), patch.dict("sys.modules", backend=b), \
+             patch("zen.render_template", return_value=SimpleNamespace(render=render)), \
+             patch("builtins.input", side_effect=["keep", long, "retry", ""]), \
+             patch("sys.argv", args), redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+            main()
+            self.assertIn("4100", err.getvalue())
+            self.assertEqual(seen[-1], ["keep", "", "retry"])
+            with patch("sys.argv", args + [long]), self.assertRaisesRegex(ValueError, "4096"):
+                main()
+
+    def test_cancelled_turn_restores_history_and_draws(self):
+        import os
+        from unittest.mock import Mock
+        for flags in ([], ["--profile", "swell", "--adaptive", "--q6-decode"]):
+            b = SimpleNamespace(trunk=Mock(), queue=Mock(), sampler=SimpleNamespace(position=0, draft_position=0))
+            seen = []
+
+            def respond(backend, chat, messages, *args):
+                seen.append([m["content"] for m in messages])
+                if len(seen) == 2:
+                    b.sampler.position = 21
+                    b.sampler.draft_position = 23
+                    raise KeyboardInterrupt
+                if len(seen) == 3:
+                    self.assertEqual((b.sampler.position, b.sampler.draft_position), (5, 5))
+                b.sampler.position = 5
+                return "answer"
+
+            with patch("zen.check"), patch.dict(os.environ), patch.dict("sys.modules", backend=b), \
+                 patch("zen.render_template"), patch("zen.reply", side_effect=respond), \
+                 patch("builtins.input", side_effect=["keep", "drop", "retry", ""]), \
+                 patch("sys.argv", ["zen.py", "--model", "m", "--runtime", "r"] + flags), \
+                 redirect_stderr(StringIO()), redirect_stdout(StringIO()):
+                main()
+            b.trunk.pi_clear.assert_called_once()
+            b.queue.finish.assert_called_once()
+            self.assertEqual(seen[-1], ["keep", "answer", "retry"])
+
+
 class ChainTests(unittest.TestCase):
+    def test_short_raw_prompt_does_not_copy_an_incomplete_tail(self):
+        for length in (1, 2):
+            b = ScriptedBackend([])
+            b.piece = lambda token: b"1"
+            b.forward = lambda ids, reset: 50
+            b.verify = lambda *args: iter([50])
+            self.assertEqual(list(generate(b, [50] * length, 8, [])), [50] * 8)
+
+    def test_tag_copy_requires_both_neighbors_in_prompt(self):
+        pieces = [b"\n", b"</", b"tag", b">", b"X", b"<", b"=x"]
+        prefix = [0, 1, 2, 3, 0, 4, 5, 2]
+        for size, expected in ((1, None), (5, (3, 0))):
+            copies = LeapCopies(size, pieces.__getitem__, tuple)
+            copies.update(prefix)
+            self.assertEqual(copies.suggest(prefix, 6), expected)
+
     def test_stop_after_each_observed_draft(self):
         for signals, width in (([.25], 2), ([.98, .2], 2), ([.98, .98, .1], 2), ([.98] * 3, 4)):
             b = ScriptedBackend([0])

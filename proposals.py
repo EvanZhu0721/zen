@@ -68,6 +68,8 @@ class RollCopies(Copies):
         """All complete occurrences in this prompt must have the same tail."""
         text = self.text
         end = self.prompt_length - width
+        if end < len(key):
+            return None
         i = text.find(key, 0, end)
         if i < 0:
             return None
@@ -188,6 +190,8 @@ class LeapCopies(RollCopies):
             tag, start = self.text[-5], -2
         else:
             return
+        if self.prompt_length < 5:
+            return None
         i = self.text.find(tag, 2, self.prompt_length-2)
         while i >= 0:
             if (self.piece(prefix[i-1]) == b'</' and self.piece(prefix[i+1]) == b'>'

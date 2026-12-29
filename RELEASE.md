@@ -1,3 +1,17 @@
+# Zen v0.1.1 · Pier
+
+This patch fixes chat recovery on Windows. It uses the same native build and model files as [v0.1.0](https://github.com/EvanZhu0721/zen/releases/tag/v0.1.0).
+
+- A message that exceeds the context window now leaves the previous turns intact. Shorten it and try again. One-shot prompts still exit with an error.
+- Press Ctrl+C during generation to discard the current turn. Zen clears the interrupted cache, restores the sampling position and rebuilds the previous messages on the next request. Press Ctrl+C at the input prompt to exit.
+- Raw token generation now skips incomplete copy matches on one- and two-token prompts.
+
+All 34 CPU tests passed. Two additional interactive subprocess checks used real stdin, a process-local SIGINT and a scripted backend. The [GPU measurements and quality limits](https://github.com/EvanZhu0721/zen/blob/v0.1.0/RELEASE.md) belong to v0.1.0. The 4K scope is unchanged. Prefix reuse can exceed the 3% TV goal. Use `--no-prefix-cache` for fresh prompts.
+
+[Build and run](https://github.com/EvanZhu0721/zen/blob/v0.1.1/README.md#build-on-windows-x64) · [Changes since v0.1.0](https://github.com/EvanZhu0721/zen/compare/v0.1.0...v0.1.1)
+
+---
+
 # Zen v0.1.0 · Pier
 
 Pier is the first tagged Zen source release. It targets one Qwen4-35B-A3B UD-Q6_K_XL sequence on an RX 7900 XTX with 24 GB of VRAM under Windows x64.

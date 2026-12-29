@@ -134,7 +134,7 @@ if code:
     raise RuntimeError(f"trunk.init returned {code}")
 
 trunk.report_costs.restype = trunk.cache_report.restype = None
-trunk.report_draft.restype = trunk.close_pool.restype = None
+trunk.report_draft.restype = trunk.close_pool.restype = trunk.pi_clear.restype = None
 atexit.register(trunk.close_pool)
 max_verify = trunk.pi_max_verify() if requested_width == 8 else 4
 if max_verify < requested_width:

@@ -1,10 +1,10 @@
-# Zen v0.1.0 · Pier
+# Zen v0.1.1 · Pier
 
 Zen runs **Qwen4-35B-A3B UD-Q6_K_XL** on one **Radeon RX 7900 XTX** under Windows x64. It streams one conversation in a terminal. History and prefix checkpoints live in memory. There is no server, tool runner or saved chat history.
 
 This [source release](RELEASE.md) supports a 4,096-token window, greedy generation and four-row verification. The default **Cove** profile uses the stock Vulkan plugin. [**Swell**](#build-swell) builds a custom plugin. Use `--profile swell --q6-decode --adaptive` for the Pier configuration tested on the target card. Temperature sampling is optional. Long windows, eight-row verification and expert prefetch remain experimental.
 
-**Quality limit.** Reusing a prefix can change next-token probabilities. In a 33-request replay, mean first-token TV against a fresh llama.cpp Q6 computation was 6.53%, above our 3% target. Add `--no-prefix-cache` to recompute each prompt at the cost of higher first-token latency. Agreement with BF16 at 2% TV remains unverified. See the [scope and measurements](RELEASE.md) before comparing speeds.
+**Quality limit.** Reusing a prefix can change next-token probabilities. In a 33-request replay on v0.1.0, mean first-token TV against a fresh llama.cpp Q6 computation was 6.53%, above our 3% target. Add `--no-prefix-cache` to recompute each prompt at the cost of higher first-token latency. Agreement with BF16 at 2% TV remains unverified. See the [scope and measurements](RELEASE.md) before comparing speeds.
 
 ## License
 
@@ -86,7 +86,7 @@ $model = "..\models\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
 & $py zen.py --profile swell --runtime $runtime --model $model --q6-decode --adaptive --stats
 ```
 
-The 256k example uses an existing source file to exercise file input. Supply your own UTF-8 text to test a full window. Omit the prompt for an interactive conversation. Submit an empty line to exit. Each process owns one sequence. The window includes the rendered chat history and reply. The default reply limit is 1,024 tokens. Restart to clear history. Output streams as UTF-8. The stats line reports prompt length, reused prefix length, counts of rounds at each depth and width switches.
+The 256k example uses an existing source file to exercise file input. Supply your own UTF-8 text to test a full window. Omit the prompt for an interactive conversation. An oversized message leaves earlier turns intact. Press Ctrl+C during generation to discard the unfinished turn. The next reply rebuilds the last completed history. An empty line or Ctrl+C at the input prompt exits. Each process owns one sequence. The window includes the rendered chat history and reply. The default reply limit is 1,024 tokens. Restart to clear history. Output streams as UTF-8. The stats line reports prompt length, reused prefix length, counts of rounds at each depth and width switches.
 
 Rebuild the selected profile before trying a new window. `--context 128k` allocates 131,072 total positions. `--context 256k` allocates 270,336 so a rendered prompt of 262,144 tokens leaves 8,192 for the reply. Numeric `262144` selects that exact total including the reply. The output limit still applies. Long mode advances the trunk and draft together in 512-token blocks. It leaves a 3,264 MiB memory reserve for the desktop and growing workspaces. The extra KV memory reduces the number of resident experts. Prompts longer than 8,192 tokens skip the backup snapshot, so editing history can require reading the prompt again. The 4K measurements below apply to the default window.
 
