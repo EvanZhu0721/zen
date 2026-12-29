@@ -29,11 +29,13 @@ static void close() {
 }
 static int predict() {
     int n=int(history.size()), best=0, count=0, winner=-1;
+    // This optional CPU prediction only needs the recent suffix.
+    const int start=std::max(0,n-4096);
     int support=0;
     int candidates[4096];
-    for(int k=n-2;k>=0;--k) {
+    for(int k=n-2;k>=start;--k) {
         int l=0;
-        while(k>=l && history[k-l]==history[n-1-l]) ++l;
+        while(k-l>=start && history[k-l]==history[n-1-l]) ++l;
         if(!l || l<best) continue;
         if(l>best) { best=l; count=0; }
         candidates[count++]=history[k+1];

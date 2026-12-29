@@ -14,6 +14,21 @@ class Copies:
     def update(self, prefix):
         self.text += "".join(map(chr, prefix[len(self.text):]))
 
+    def extend(self, draft):
+        """Only extend an exact eight-ID context with an unambiguous continuation."""
+        key = self.text[-5:] + "".join(map(chr, draft))
+        end = len(self.text) - 4
+        pos = self.text.find(key, 0, end)
+        if pos < 0:
+            return None
+        start = pos + len(key)
+        tail = self.text[start:start + 4]
+        while (pos := self.text.find(key, pos + 1, end)) >= 0:
+            start = pos + len(key)
+            if self.text[start:start + 4] != tail:
+                return None
+        return tuple(map(ord, tail))
+
     def suggest(self, prefix, first=None):
         text = self.text
         key = text[-5:] if first is None else text[-5:] + chr(first)

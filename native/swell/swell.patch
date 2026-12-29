@@ -1,6 +1,6 @@
 --- a/cache.hpp
 +++ b/cache.hpp
-@@ -65,18 +65,18 @@
+@@ -65,18 +65,28 @@
      if ((!((target==draft_target && info->size==draft_size) || (target>=0 && info->size>=3*bytes)) || !q->extra.h.type)) return next(d,info,cb,out);
      U families[]={q->family,q->extra.family};
      auto copy=*info;
@@ -13,16 +13,26 @@
  }
  
 -static Buffer buffer(Z size,U usage,U flags) {
++// Set once before the device and its banks are created.
++static const bool lend_banks=[] {
++    auto mode=std::getenv("ZEN_EXPERT_PREFETCH");
++    return mode && !std::strcmp(mode,"lend");
++}();
++static const bool advance_pages=lend_banks || [] {
++    auto mode=std::getenv("ZEN_EXPERT_PREFETCH");
++    return mode && !std::strcmp(mode,"pages");
++}();
++
 +static Buffer buffer(Z size,U usage,U flags,bool optional_page=false) {
      Buffer b{};
      U families[]={dev.family,dev.extra.family};
      BufferInfo info{{12},0,size,usage};
 -    if (dev.extra.h.type && flags==7 && size>=2*bytes) {
-+    if (dev.extra.h.type && (optional_page || (flags==7 && size>=2*bytes))) {
++    if (dev.extra.h.type && (optional_page || (flags==7 && (usage==35 || size>=2*bytes)))) {
          info.mode=1;
          info.usage|=2u;
          info.count=2;
-@@ -92,8 +92,16 @@
+@@ -92,8 +102,16 @@
          if(best==~0u) best=j;
          if(flags==1 ? !(bits&2) : (bits&8)) {best=j;break;}
      }
@@ -41,15 +51,15 @@
      HOT_CHECK(BindBufferMemory,device,b.buf,b.mem,Z(0));
      if(flags&2) HOT_CHECK(MapMemory,device,b.mem,Z(0),size,0u,&b.map);
      return b;
-@@ -340,6 +348,7 @@
-     auto ctx=dispatch(cmd);
+@@ -364,6 +382,7 @@
+     }
      reinterpret_cast<decltype(&push)>(ctx->vkCmdPushConstants)(cmd,l,stages,off,size,data);
      hot::push(off,size,data);
 +    if(pi_bulk) causal::tidepack::push(cmd,l,stages,off,size,data);
+     inline_q8::pending=nullptr;
      pushed=cmd;
      eligible=false;
-     if((!active && !pi_checkpoint_tail) || off || size!=48) return;
-@@ -437,6 +446,11 @@
+@@ -463,6 +482,11 @@
  }
  
  
@@ -61,7 +71,7 @@
  namespace lead {
  struct Transfer { H cmd,available,ready,hits; };
  static Transfer jobs[count];
-@@ -498,7 +512,7 @@
+@@ -524,7 +548,7 @@
  
  static void init() {
      if(!dev.extra.h.type || dev.family==dev.extra.family || !dev.compute ||
@@ -70,7 +80,7 @@
      call("vkGetDeviceQueue2",device,&dev.extra,&queue);
      check(dev.set_data(device,queue),"queue loader data");
      commands=make("vkCreateCommandPool",CmdPool{{39},2,dev.extra.family});
-@@ -509,6 +523,7 @@
+@@ -535,6 +559,7 @@
      p[0]=256;
      for(U e=0;e<256;++e) { p[2*e+1]=e; p[2*e+2]=1; }
      _mm_sfence();
@@ -78,7 +88,7 @@
      for(U i=1;i<count;++i) {
          if(i==loan) continue;
          auto &t=jobs[i];
-@@ -544,6 +559,277 @@
+@@ -570,6 +595,290 @@
          _mm256_store_si256(reinterpret_cast<__m256i*>(dst+j), v);
      }
  }
@@ -123,6 +133,7 @@
 +static std::vector<Move> moves[count];
 +static U restored[count];
 +static Z copied, repaired;
++#include "prefetch.hpp"
 +
 +static void retire(H cmd) {
 +    if (!running) return;
@@ -132,7 +143,7 @@
 +    bool before=true;
 +    for (U side=0;side<3;++side) if (e.mask&(1u<<side)) {
 +        U i=e.before[side];
-+        if(i>=count || moves[i].empty() || e.after[side]!=i+1) continue;
++        if(i>=count || (planning && i>=broken[side]) || moves[i].empty() || e.after[side]!=i+1) continue;
 +        if(before) sync(cmd,2048,2048,96,96);
 +        before=false;
 +        issue(dev.vkCmdBindPipeline,cmd,1u,sweep);
@@ -186,6 +197,7 @@
 +// Rebuild from the current logical slot table, never from the seed order.
 +// Only the compute shader needs to follow the physical slot permutation.
 +static void prepare(U i) {
++    if(planning) return prefetch(i);
 +    auto &b=banks[i];
 +    const bool borrowed=b.slots.buf==staged.buf;
 +    const U *p=static_cast<const U*>(b.meta.map);
@@ -247,6 +259,14 @@
 +    if(!(e.mask&bit)) e.before[side]=planned[side];
 +    e.mask|=bit;
 +    e.after[side]=i+1;
++    // A skipped submission can carry weights for a later layer. Use the
++    // native tensor after the break. publish() repairs missed retirements.
++    if(planning && !match && i<broken[side]) broken[side]=i;
++    if(planning && (i>=broken[side] || (!direct && banks[i].slots.buf!=staged.buf))) {
++        ++fallback;
++        planned[side]=i+1;
++        return false;
++    }
 +    if(match) {
 +        sync(cmd,2048,2048,96,96);
 +        // Borrowed pages are fully cold. Defer any fallback scatter until
@@ -276,6 +296,7 @@
 +        if(i<count) waits[nw++]=jobs[i][side].ready;
 +        i=e.after[side];
 +        if(i==count) continue;
++        if(floated) returned[i]|=1u<<side;
 +        auto &job=jobs[i][side];
 +        signals[ns]=job.available;
 +        dma[ns++]={{4},1,&job.available,&transfer,1,&job.cmd,1,&job.ready};
@@ -297,6 +318,7 @@
 +        flight[s]=resident[s]=count;
 +        planned[s]=0;
 +    }
++    plan();
 +    prepare(0);
 +    advance(Edge{7,{count,count,count},{0,0,0}},nullptr,nullptr);
 +    for(U i=1;i<count;++i) prepare(i);
@@ -329,6 +351,7 @@
 +        early=true;
 +    }
 +    if(success) check(!edges.empty(),"missing tidal submission");
++    recover_late(success);
 +    publish(success);
 +    edges.clear();
 +    running=false;
@@ -356,7 +379,7 @@
  static void record_dma() {
      U mask[256]={};
      for (U i=1;i<count;++i) {
-@@ -587,13 +873,16 @@
+@@ -613,13 +922,19 @@
  static void fill_hits(H cmd) {
      auto it=marks.find(cmd);
      if (it==marks.end() || !it->second.launch) return;
@@ -370,11 +393,14 @@
 -    enabled=true && queue && rows>=384;
 +    bool wide=queue && tidal::down.buf && staged.buf && rows>=1024;
 +    enabled=wide || (queue && capacities[loan]*3>=512 && rows>=384);
-+    if(wide) return tidal::start();
++    if(wide) {
++        tidal::planning=advance_pages && rows>=2048;
++        return tidal::start();
++    }
      if(!enabled) return;
      width=(true) ? U(rows) : 0;
      record_dma();
-@@ -668,6 +957,7 @@
+@@ -694,6 +1009,7 @@
  // GGML emits one command buffer per SubmitInfo. Preserve its timeline data,
  // order and final fence even when many infos arrive in a single call.
  static int submit(U n,const SubmitInfo *infos,H fence) {
@@ -382,7 +408,7 @@
      U begin=0;
      for(U j=0;j<n;++j) {
          auto &s=infos[j];
-@@ -699,6 +989,11 @@
+@@ -725,6 +1041,11 @@
  }
  static void finish(bool success) {
      if(!enabled) return;
@@ -394,7 +420,7 @@
      if(success) check(!marks.empty(),"missing compute submission");
      if(outstanding) {
          join();
-@@ -707,6 +1002,7 @@
+@@ -733,6 +1054,7 @@
      enabled=false;
  }
  static void close() {
@@ -402,7 +428,23 @@
      std::fprintf(stderr,"[lead] queue=%d issued=%llu used=%llu\n",int(queue!=nullptr),issued,used);
      if(!queue) return;
      HOT_CHECK(QueueWaitIdle,queue);
-@@ -741,7 +1037,20 @@
+@@ -759,15 +1081,34 @@
+     if (drive::drop) return;
+     auto bind=reinterpret_cast<decltype(&bind_sets)>(ctx->vkCmdBindDescriptorSets);
+     if (point==1 && n==1 && !first && !dyn && ctx->device==device) hot::bound=values[0];
+-    if(pi_bulk && staged.buf && pipeline && !active && point==1 && n==1 && !first && !dyn && ctx->device==device) {
++    if(pi_bulk && pipeline && !active && point==1 && n==1 && !first && !dyn && ctx->device==device) {
+         auto it=saved.find(values[0]);
+-        if(it!=saved.end() && it->second.size==5 && it->second.r[0].size==bytes) {
++        // Full Q6_K banks read the original five bindings. Leave all other
++        // descriptors alone unless both the module and the MoE shape match.
++        if(it==saved.end()) {
++            if(H flat=causal::tidepack::choose(cmd,l,pipeline,3))
++                issue(dev.vkCmdBindPipeline,cmd,1u,flat);
++        }
++        if(staged.buf && it!=saved.end() && it->second.size==5 && it->second.r[0].size==bytes) {
+             auto s=it->second;
+             auto &b=*s.bank;
              U bit=1u<<s.side;
              if(!(b.recorded & bit)) {
                  b.recorded|=bit;
@@ -423,34 +465,34 @@
                  // The two input projections have identical routing. Stage the
                  // other while the first executes, then stage down into page 0.
                  bool pair = capacities[loan]*3>=512;
-@@ -810,6 +1119,8 @@
+@@ -836,6 +1177,8 @@
                     row_stride!=b.checkpoint_stride)
              return bind(cmd,point,l,first,n,values,dyn,offsets);
          if (!(b.recorded & (1u<<s.side))) ++tail_sides;
 +        if (fjord_active && !fjord_pc[10] && fjord_pc[5]==fjord_pc[0]*fjord_pc[9] &&
 +            fjord_pc[6]==8*fjord_pc[3]) drive::cols=fjord_pc[0];
      }
-     auto native_sets = tail ? b.bulk : b.native;
-     H loader = tail ? b.checkpoint_load : b.transfer;
-@@ -822,7 +1133,7 @@
+     if(!tail) inline_q8::select(s);
+     auto native_sets = tail ? b.bulk : paired && verify_width==8 ? b.native8 : paired && verify_width==2 && b.transfer2 ? b.native2 : b.native;
+@@ -855,7 +1198,7 @@
          issue(dev.vkCmdBindPipeline,cmd,1u,!row_stride ? choose_one : verify_width>2 ? (row_stride==8 ? many8p : many256p) : row_stride==8 ? choose : choose_wide);
          dev.run_dispatch(cmd,1u,1u,1u);
          sync(cmd,2048,2050,64,97);
--        if(paired && verify_width==4 && s.side<2) {
-+        if((paired || (tail && fjord_active)) && verify_width==4 && s.side<2) {
+-        if(paired && (verify_width==4 || verify_width==8) && s.side<2) {
++        if(((paired && verify_width==8) || ((paired || (tail && fjord_active)) && verify_width==4)) && s.side<2) {
              issue(dev.vkCmdBindPipeline,cmd,1u,part[s.side]);
              dev.run_dispatch(cmd,210u,1u,1u);
              sync(cmd,2048,2048,64,32);
-@@ -836,7 +1147,7 @@
+@@ -869,7 +1212,7 @@
              issue(dev.vkCmdDispatchIndirect,cmd,b.meta.buf,Z(27*4));
          }
          issue(dev.vkCmdBindPipeline,cmd,1u,pipeline);
--    } else if(paired && verify_width==4 && s.side<2 && b.recorded<4) {
-+    } else if((paired || (tail && fjord_active)) && verify_width==4 && s.side<2 && b.recorded<4) {
+-    } else if(paired && (verify_width==4 || verify_width==8) && s.side<2 && b.recorded<4) {
++    } else if(((paired && verify_width==8) || ((paired || (tail && fjord_active)) && verify_width==4)) && s.side<2 && b.recorded<4) {
          sync(cmd,2048,2048,64,32);
          bind(cmd,1,layout,0,1,&loader,0,nullptr);
          issue(dev.vkCmdBindPipeline,cmd,1u,stream);
-@@ -852,7 +1163,7 @@
+@@ -885,7 +1228,7 @@
  }
  
  static void select_pages() {
@@ -459,7 +501,7 @@
      const bool use_draft=bool(true);
      if (use_draft) ++draft_bulks;
      auto next=use_draft ? draft_pages : banks[loan].slots;
-@@ -867,7 +1178,10 @@
+@@ -900,7 +1243,10 @@
      }
  }
  static void begin_step(bool one, bool pair) {
@@ -471,7 +513,7 @@
      hot::scan=nullptr; hot::copied=0;
      drive::batch=nullptr;
      drive::drop=false;
-@@ -893,7 +1207,9 @@
+@@ -931,7 +1277,9 @@
      auto src=banks[il].host[side]=static_cast<const char *>(data);
      for(U j=0;j<capacity;++j) std::memcpy(dst+j*stride,src+prior[il][capacity-1-j]*stride,stride);
  }
@@ -482,7 +524,7 @@
      seeded_width=verify_limit;
      for(U i=0;i<count;++i) {
          auto &b=banks[i];
-@@ -902,7 +1218,12 @@
+@@ -940,7 +1288,12 @@
          // Metadata stays in logical order. The three projections share one
          // physical permutation, constant until the next reset. Index zero
          // preserves the scalar route's invalid-ID sentinel.
@@ -496,7 +538,7 @@
          physical[0] = ~0u;
          if (initial) {
              for (U j=0; j<capacity; ++j) physical[j+1]=j;
-@@ -915,6 +1236,7 @@
+@@ -953,6 +1306,7 @@
                  const U owner=owners[j-1];
                  if (!owner || owner>256) std::abort();
                  resident[owner]=physical[j]+1;
@@ -504,7 +546,7 @@
              }
              // Reserve *all* hits before overwriting any vacated slot.
              for (U j=1; j<=capacity; ++j) {
-@@ -922,13 +1244,29 @@
+@@ -960,13 +1314,29 @@
                  physical[j]=found-1;
                  if (found) taken[found-1]=true;
              }
@@ -537,7 +579,7 @@
              }
          }
          std::memset(p,0,13312);
-@@ -942,11 +1280,23 @@
+@@ -977,11 +1347,28 @@
              p[65+prior[i][capacity-1-j]]=j+1;
              p[321+j]=prior[i][capacity-1-j]+1;
          }
@@ -559,29 +601,37 @@
  // Include Vulkan padding in each pending bank.
  static Z required(U capacity) {
 -    H buf=make("vkCreateBuffer",BufferInfo{{12},0,3*capacity*stride,32});
-+    H buf=make("vkCreateBuffer",BufferInfo{{12},0,3*capacity*stride,34});
++    U families[]={dev.family,dev.extra.family};
++    BufferInfo info{{12},0,3*capacity*stride,lend_banks ? 35u : 34u};
++    if(dev.extra.h.type && (lend_banks || info.size>=2*bytes)) {
++        info.mode=1; info.count=2; info.families=families;
++    }
++    H buf=make("vkCreateBuffer",info);
      Requirements r;
      call("vkGetBufferMemoryRequirements",device,buf,&r);
      call("vkDestroyBuffer",device,buf,nullptr);
-@@ -959,7 +1309,7 @@
+@@ -994,7 +1381,10 @@
      b={};
  }
  static void populate_slots(ggml_backend_dev_t gpu) {
--    constexpr Z reserve=1140ull<<20;
-+    constexpr Z reserve=1590ull<<20;
+-    const Z reserve=(context_window > 4096 ? 3264ull : 1140ull)<<20;
++    const Z floor_mib = context_window > 4096 ? 3264ull : 3072ull;
++    const char *room = std::getenv("ZEN_RESERVE_MIB");
++    const Z requested = room ? std::strtoul(room,nullptr,10) : 0;
++    const Z reserve = (requested >= floor_mib && requested <= 8192 ? requested : floor_mib)<<20;
      constexpr double MiB=1048576.;
      auto available=[&]() -> Z {
          size_t free,total;
-@@ -1063,7 +1413,7 @@
+@@ -1099,7 +1489,7 @@
          for(U i:order) {
              auto &b=banks[i];
              if(b.slots.buf) continue;
 -            b.slots=buffer(3*capacities[i]*stride,32,7);
-+            b.slots=buffer(3*capacities[i]*stride,34,7);
++            b.slots=buffer(3*capacities[i]*stride,lend_banks ? 35 : 34,7);
              // Same three contiguous views as Mirror::init, including on reseed.
              for(U side=0;side<3;++side)
                  seed(i,side,static_cast<const char *>(b.mapped)+side*bytes);
-@@ -1110,6 +1460,7 @@
+@@ -1155,6 +1545,7 @@
      hot::native=make("vkCreatePipelineLayout",Layout{{30},0,1,&native_dsl,1,range});
      hot::store=kernel(pi_store,hot::native);
      load_bulk=kernel(compose,hot::native);
@@ -589,7 +639,7 @@
      populate_slots(gpu);
      loan=U(std::max_element(capacities,capacities+count)-capacities);
      if(capacities[loan]*3>=256) staged=banks[loan].slots;
-@@ -1117,6 +1468,7 @@
+@@ -1162,6 +1553,7 @@
      for(U c:capacities) total_slots+=c;
      reset_cache(true);
      lead::init();
@@ -751,15 +801,15 @@
          return;
 --- a/mask.hpp
 +++ b/mask.hpp
-@@ -218,11 +218,83 @@
+@@ -218,11 +218,86 @@
  }
  
  namespace causal {
 +
 +namespace tidepack {
-+struct Prefix { Words src,dst; };
++struct Prefix { Words src,dst,flat; };
 +#include "tidepack.inc"
-+struct Variant { H layout,alt; };
++struct Variant { H layout,alt,flat; };
 +static std::unordered_map<H,const Prefix*> shaders;
 +static std::unordered_map<H,Variant> variants;
 +
@@ -791,17 +841,20 @@
 +    auto shader=reinterpret_cast<int(*)(H,const Module*,H,H*)>(get(d,"vkCreateShaderModule"));
 +    auto build=reinterpret_cast<int(*)(H,H,U,const Compute*,H,H*)>(get(d,"vkCreateComputePipelines"));
 +    // Inherit the exact specialization, subgroup size, layout and pNext chains.
-+    Words code=prefix->dst;
-+    code.insert(code.end(),std::begin(direct),std::end(direct));
-+    Module m={{16},0,code.size()*4,code.data()};
-+    auto alt=info;
-+    if(shader(d,&m,nullptr,&alt.stage.module)) return;
-+    H p{};
-+    int rc=build(d,c,1,&alt,cb,&p);
-+    reinterpret_cast<void(*)(H,H,H)>(get(d,"vkDestroyShaderModule"))(d,alt.stage.module,nullptr);
-+    if (rc || !p) return;
++    auto compile=[&](Words code,const U *body,Z count) -> H {
++        code.insert(code.end(),body,body+count);
++        Module m={{16},0,code.size()*4,code.data()};
++        auto alt=info;
++        if(shader(d,&m,nullptr,&alt.stage.module)) return nullptr;
++        H p{};
++        int rc=build(d,c,1,&alt,cb,&p);
++        reinterpret_cast<void(*)(H,H,H)>(get(d,"vkDestroyShaderModule"))(d,alt.stage.module,nullptr);
++        return rc ? nullptr : p;
++    };
++    H p=compile(prefix->dst,direct,sizeof direct/sizeof(U));
++    H flat=compile(prefix->flat,full_bank,sizeof full_bank/sizeof(U));
 +    std::lock_guard<std::mutex> guard(lock);
-+    variants[native]={info.layout,p};
++    variants[native]={info.layout,p,flat};
 +}
 +
 +static thread_local H pc_layout,pc_cmd;
@@ -818,11 +871,11 @@
 +    rows=p[0];
 +}
 +static H choose(H cmd,H l,H native,U side) {
-+    if(cmd!=pc_cmd || l!=pc_layout || rows!=(side==2 ? 2048u : 512u)) return nullptr;
++    if(cmd!=pc_cmd || l!=pc_layout || (side<3 && rows!=(side==2 ? 2048u : 512u))) return nullptr;
 +    std::lock_guard<std::mutex> guard(lock);
 +    auto it=variants.find(native);
 +    if(it==variants.end() || it->second.layout!=l) return nullptr;
-+    return it->second.alt;
++    return side==3 ? it->second.flat : it->second.alt;
 +}
 +}
 +
@@ -835,7 +888,7 @@
      auto w=info->code;
      for(size_t i=5;i<info->size/4;i+=w[i]>>16){
          if((w[i]&65535)==54)break;
-@@ -242,6 +314,7 @@
+@@ -242,6 +317,7 @@
      auto spec=*static_cast<const Spec*>(info->stage.spec);
      if (spec.count==2 && spec.bytes==8) drive::create(d,c,*info,cb,*out);
      auto s=spec.values;
@@ -843,21 +896,23 @@
      if(spec.count!=18||spec.bytes!=72||s[12]!=1||s[13]!=1||s[3]!=256||s[4]!=256||!s[17]||
         !(s[10]&2)||(s[10]&(16|64|512))||s[16])return rc;
      std::lock_guard<std::mutex> guard(lock);
-@@ -287,6 +360,11 @@
+@@ -287,7 +363,13 @@
  static void destroy(H d,H p,H cb){
      auto fn=reinterpret_cast<decltype(&destroy)>(dispatch(d)->lookup(d,"vkDestroyPipeline"));
      std::lock_guard<std::mutex> guard(lock);
 +    auto tp=tidepack::variants.find(p);
 +    if(tp!=tidepack::variants.end()) {
-+        fn(d,tp->second.alt,cb);
++        if(tp->second.alt) fn(d,tp->second.alt,cb);
++        if(tp->second.flat) fn(d,tp->second.flat,cb);
 +        tidepack::variants.erase(tp);
 +    }
+     inline_q8::pipes.erase(p);
      auto alt=drive::pipelines.find(p);
      if (alt!=drive::pipelines.end()) { fn(d,alt->second,cb); drive::pipelines.erase(alt); }
      auto it=pipelines.find(p);
 --- a/trunk.cpp
 +++ b/trunk.cpp
-@@ -89,7 +89,7 @@
+@@ -91,7 +91,7 @@
  void restore_slots();
  void draft_capture(bool);
  uint8_t *draft_backup();
@@ -866,7 +921,7 @@
  void lead_finish(bool);
  void pi_free_slots();
  void release_replay();
-@@ -314,7 +314,7 @@
+@@ -317,7 +317,7 @@
  void cache_allocate(int il);
  void *cache_data(int il);
  bool cache_init(ggml_backend_dev_t dev);
@@ -875,16 +930,16 @@
  static bool keep_experts = false;
  void cache_step(bool one,bool pair=false);
  void cache_close();
-@@ -537,7 +537,7 @@
+@@ -548,7 +548,7 @@
      }
      auto cp = llama_context_default_params();
-     cp.n_ctx = 4096;
+     cp.n_ctx = context_window;
 -    cp.n_ubatch = 3*prefill_page;
 +    cp.n_batch = cp.n_ubatch = 5*prefill_page;
      cp.swa_full = false;
      cp.n_outputs_max = cp.n_outputs_max_per_seq = 9;
-     cp.n_rs_seq = 3;
-@@ -688,12 +688,109 @@
+     wide_verification = std::getenv("ZEN_VERIFY8") && !std::strcmp(std::getenv("ZEN_VERIFY8"), "1")
+@@ -703,14 +703,111 @@
      pool = nullptr;
  }
  
@@ -986,7 +1041,9 @@
  namespace prefix { const float * append(const int32_t *, int); }
  extern "C" __declspec(dllexport) const float *forward(const int32_t *ids, int n, bool reset, bool split) {
 +    swell::Scope rows_scope;
-     verify_pair=!split && ((!reset && (n==2 || n==verify_limit)) || (reset && n==4 && verify_limit==4));
+     const bool extra = !split && !reset && n == 8;
+     if (extra && (!wide_verification || !pi_capacity_ok(8))) return nullptr;
+     verify_pair=!split && ((!reset && (n==2 || n==verify_limit || extra)) || (reset && n==4 && verify_limit==4));
      verify_width = verify_pair ? n : verify_limit;
      timing_active = !reset;
 +    // The last async future also joins on every pre-submit error return.
@@ -994,7 +1051,7 @@
      if (reset) {
          ahead::drain();
          ahead::history.clear();
-@@ -701,7 +798,13 @@
+@@ -718,7 +815,13 @@
          warm::micros=0; warm::count=0;
          reset_draft_replay();
          reset_costs();
@@ -1009,7 +1066,7 @@
      }
      captured = false;
      if (!ctx || !ids || n <= 0) return nullptr;
-@@ -713,7 +816,7 @@
+@@ -730,7 +833,7 @@
      if(!ahead::decode && !verify_pair) ahead::pending=false;
      ahead::history.insert(ahead::history.end(),ids,ids+n);
      select_path(n == 1 || verify_pair);
@@ -1018,7 +1075,7 @@
      if (reset) std::fill_n(states.data(),8192,0.f);
      size_t offset=8192;
      // The tail bypasses the loan bank. Join its restore even on failure.
-@@ -741,7 +844,13 @@
+@@ -758,7 +861,16 @@
          if (true && split && n > prefill_page+4) {
              const int span = n-4;
              const int left = 1+(span-1)%prefill_page;
@@ -1026,14 +1083,17 @@
 +            if (!pos && span>5*prefill_page) {
 +                // Leave a full page for the last irregular attention slice.
 +                count = span>6*prefill_page ? 5*prefill_page : 4*prefill_page;
++            } else if (!pos && left<=8 && span>2*prefill_page) {
++                // Keep the small slice and its final page on the original kernels.
++                count = span-left-prefill_page;
 +            } else if ((!pos || (pos>=4*prefill_page && span<=3*prefill_page)) &&
-+                       span<=5*prefill_page && left>8) {
++                       span<=5*prefill_page && left>8 && (span<=1024 || pos%256==0)) {
 +                count = span;
 +            } else if ((span<=2*prefill_page || (span<=3*prefill_page && !pos)) && left > 8 && pos+span < 2048) {
                  count = span;
              } else if (n-count >= 2*prefill_page+4 && pos+2*prefill_page < 2048) {
                  count = 2*prefill_page;
-@@ -759,7 +868,7 @@
+@@ -776,7 +888,7 @@
          pi_bulk = count > 8;
          if (pi_bulk) pages.dirty=true;
          cache_step(verify_width<=8 && decoding && (count==1 || verify_pair),verify_pair);
@@ -1042,7 +1102,7 @@
          pi_checkpoint_tail = split && !decoding && offset > 8192 &&
                               n == count && count == 4 && verify_width == 4 && verify_limit == 4;
          const int fjord_arm=pi_checkpoint_tail ? (int(bool(true))) : -1;
-@@ -771,6 +880,7 @@
+@@ -788,6 +900,7 @@
              fjord_begin();
          }
          const int tail_rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
@@ -1050,7 +1110,7 @@
          if (resident) {
              select_path(false);
              if (tail_rc) fjord_end(false);
-@@ -801,8 +911,17 @@
+@@ -818,8 +931,17 @@
          pi_bulk = false;
          auto h=llama_get_embeddings_nextn(ctx);
          if(!h) return nullptr;
@@ -1069,17 +1129,20 @@
 +        offset+=size_t(count-first)*8192;
          n -= count;
      }
-     if (!compact_compute && captured) {
-@@ -1200,12 +1319,14 @@
-     draft_start = reused ? length(draft_ctx) : 0;
-     prompt = n;
-     int fresh = n-reused;
-+    foam::Flight flight(n, !reused && split && width == 4 && verify_limit == 4);
-     const int append_limit = width == 4 ? (true ? 47 : 127) : 256;
+     if (!prefill_chunk && !compact_compute && captured) {
+@@ -1243,15 +1365,17 @@
+         }
+     }
+     int fresh = n-cursor;
++    foam::Flight flight(n, !cursor && split && width == 4 && verify_limit == 4);
+     // Keep the final four rows on the same path as a split cold prompt.
+     static const char * tail_mode = std::getenv("ZEN_PREFILL_TAIL");
+     const bool align_tail = split && context_window <= 4096 && tail_mode && !std::strcmp(tail_mode, "1");
+     const int append_limit = width == 4 ? (align_tail ? 4 : 47) : 256;
      const float * result = !fresh ? output :
-         !reused ? forward(ids, n, true, split) :
-         fresh <= append_limit ? append(ids+reused, fresh) :
-         forward(ids+reused, fresh, !reused, split);
+         !cursor ? forward(ids, n, true, split) :
+         cursor == reused && fresh <= append_limit ? append(ids+cursor, fresh) :
+         forward(ids+cursor, fresh, false, true);
      if (!result) return nullptr;
 +    if (flight.filled) draft_start = flight.filled;
      // draft(false) starts at row 1. Row 0 is needed for its one-token repair.
@@ -1135,7 +1198,7 @@
 +}
 --- a/llama-context.cpp
 +++ b/llama-context.cpp
-@@ -2631,7 +2631,12 @@
+@@ -2710,7 +2710,12 @@
                  float * embd_nextn_out = embd_nextn.data + offset*n_embd;
  
                  GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
@@ -1216,13 +1279,13 @@
 +    ggml_tensor * conv_input = nullptr;
 +    ggml_tensor * conv_output_silu = nullptr;
 +    if (n_seqs == 1 && n_seq_tokens >= 1024 && n_seq_tokens <= 2560 && n_seq_tokens % 4 == 0 &&
-+            cparams.rs_replay && cparams.n_rs_seq == 3 && conv_kernel_size == 4 &&
-+            conv_channels == 8192 && conv_states_all->ne[0] == 7 * conv_channels &&
++            cparams.rs_replay && (cparams.n_rs_seq == 3 || cparams.n_rs_seq == 7) && conv_kernel_size == 4 &&
++            conv_channels == 8192 && conv_states_all->ne[0] == (4 + cparams.n_rs_seq) * conv_channels &&
 +            conv_states_all->ne[1] == 1 && mctx_cur->get_head() == 0 &&
 +            conv_states_all->type == GGML_TYPE_F32 && inp->rep_cols_r->ne[0] == 3) {
 +        // Keep build_rs, including zeroing and moves. Read the actual replay indices.
 +        auto * rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], 1);
-+        auto * hist = ggml_reshape_3d(ctx0, rows, conv_channels, 7, 1);
++        auto * hist = ggml_reshape_3d(ctx0, rows, conv_channels, 4 + cparams.n_rs_seq, 1);
 +        auto * window = ggml_get_rows(ctx0, hist, inp->rep_cols_r);
 +        ggml_tensor * args[] = { qkv_mixed, conv_kernel, window };
 +        auto * fused = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, 1, 1,
@@ -1233,7 +1296,7 @@
 +            cb(hist, "conv_hist", il);
 +            // Materialize the window before overwriting the same cache row.
 +            ggml_build_forward_expand(gf, window);
-+            // Long batches commit three columns. Leave all four pending columns alone.
++            // Long batches commit three columns. Leave the pending columns alone.
 +            auto * tail = ggml_view_2d(ctx0, qkv_mixed, conv_channels, 3, qkv_mixed->nb[1],
 +                    (n_seq_tokens - 3) * qkv_mixed->nb[1]);
 +            auto * dst = ggml_view_2d(ctx0, conv_states_all, conv_channels, 3,
@@ -1264,7 +1327,7 @@
      cb(conv_output_silu, "conv_output_silu", il);
  
      ggml_tensor * conv_qkv_mix = conv_output_silu;
-@@ -1559,6 +1596,18 @@
+@@ -1567,6 +1604,18 @@
          shared_gate = ggml_sigmoid(ctx0, shared_gate);
          cb(shared_gate, "shared_expert_gate_sigmoid", il);
  
@@ -1283,7 +1346,7 @@
          ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
          cb(ffn_shexp, "ffn_shexp_gated", il);
  
-@@ -1670,7 +1719,10 @@
+@@ -1678,7 +1727,10 @@
              extern bool verify_pair;
              if(n_tokens<=9 && verify_pair) pair_rows(ple,idx.data(),idx.size());
              else if(n_tokens==1) warm_rows(ple,idx.data(),idx.size());
@@ -1359,6 +1422,17 @@
  
      if (n_embd_inp != n_embd) {
          cur = ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);
+@@ -3343,4 +3366,10 @@
+         ggml_flash_attn_ext_set_sinks(cur, sinks);
+         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
++        // b13171 leaves the last attention parameter free. Mark only the
++        // verification graph. The four-row prompt tail has one output.
++        if (n_outputs == n_tokens && (n_tokens == 4 || n_tokens == 8) &&
++                cparams.n_ctx <= 4096 && std::getenv("ZEN_PIER_DENSE")) {
++            cur->op_params[15] = 1;
++        }
+         ggml_prec_set_acc(cur, GGML_PREC_F32);
 --- a/schedule.cpp
 +++ b/schedule.cpp
 @@ -352,6 +352,10 @@

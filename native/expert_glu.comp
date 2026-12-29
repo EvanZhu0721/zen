@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer A { uint a[]; };
+layout(std430,binding=1) readonly buffer B { uint b[]; };
+layout(std430,binding=2) writeonly buffer D { uint d[]; };
+layout(push_constant) uniform Params { uint p[27]; };
+// SHARED_GATE
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    uint off=p[20];
+    d[i+(off&255u)]=swiglu(a[i+(off>>16u)],b[i+((off>>8u)&255u)],p[4]!=0u);
+}

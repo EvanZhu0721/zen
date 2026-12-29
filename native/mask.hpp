@@ -90,6 +90,8 @@ static Words rewrite(const Words &w) {
 
 }
 
+#include "expert.hpp"
+
 namespace drive {
 using Words=causal::Words;
 static std::unordered_map<H,Words> modules;
@@ -145,6 +147,8 @@ static Words rewrite(const U *w,size_t size) {
 static void prepare(H handle,const Module &m) {
     auto code=rewrite(m.code,m.size/4);
     std::lock_guard<std::mutex> guard(causal::lock);
+    if(inline_q8::match(m)) inline_q8::modules[handle]=true;
+    else inline_q8::modules.erase(handle);
     if (code.empty()) modules.erase(handle);
     else modules[handle]=std::move(code);
 }
@@ -174,11 +178,11 @@ static void create(H d,H c,const Compute &info,H cb,H native) {
 }
 
 static thread_local H batch;
-static thread_local U expected,cols,up,down;
+static thread_local U expected,cols,up,down,saved;
 static thread_local bool drop;
 
 // ggml_vk_mul_mat_vec_id_q_f16 loops over tokens with the same six ranges.
-// Only the tenth (zero-based) push word changes. Omit the three redundant
+// Only the tenth (zero-based) push word changes. Omit the remaining redundant
 // push/bind/set/dispatch sequences from the recorded command buffer.
 static bool skip(H cmd,U stages,U off,U size,const void *data) {
     cols=0;
@@ -188,7 +192,7 @@ static bool skip(H cmd,U stages,U off,U size,const void *data) {
     if (cmd==batch && stages==32 && !off && size==sizeof p) {
         std::memcpy(p,data,sizeof p);
         if (p[10]==expected) {
-            if (++expected==4) batch=nullptr;
+            if (++expected==U(verify_width)) batch=nullptr;
             return drop=true;
         }
     }
@@ -197,7 +201,36 @@ static bool skip(H cmd,U stages,U off,U size,const void *data) {
 }
 
 static bool run(H cmd,U x,U y,U z) {
-    if (drop) { drop=false; return true; }
+    if (drop) { drop=false; ++saved; return true; }
+    if (inline_q8::use_glu && cmd==pushed) {
+        inline_q8::use_glu=false;
+        issue(dev.vkCmdBindPipeline,cmd,1u,inline_q8::glu_op);
+        dev.run_dispatch(cmd,64u*(paired ? U(verify_width) : 1u),1u,1u);
+        issue(dev.vkCmdBindPipeline,cmd,1u,pipeline);
+        ++inline_q8::glu_hits;
+        return true;
+    }
+    if (inline_q8::pending) {
+        H op=inline_q8::pending;
+        inline_q8::pending=nullptr;
+        if(cmd==pushed && y==8 && z==1) {
+            // Each token has independent activations and routed IDs. Both
+            // 2-, 4- and 8-row calls already bind the full contiguous ranges.
+            U tokens=paired && !inline_q8::pc[10] && (verify_width==2 || verify_width==4 || verify_width==8)
+                     ? U(verify_width) : 1u;
+            issue(dev.vkCmdBindPipeline,cmd,1u,op);
+            dev.run_dispatch(cmd,op==inline_q8::down_op ? 256u : 32u,y,tokens);
+            if(tokens>1) {
+                expected=1;
+                batch=cmd;
+                ++(op==inline_q8::down_op ? down : up);
+            }
+            cols=0;
+            inline_q8::hits+=tokens;
+            inline_q8::expands=op==inline_q8::down_op ? 0u : inline_q8::expands+tokens;
+            return true;
+        }
+    }
     if (!cols || cmd!=pushed || y!=8 || z!=1) return false;
     auto k=cols;
     cols=0;
@@ -209,7 +242,7 @@ static bool run(H cmd,U x,U y,U z) {
         alt=it->second;
     }
     issue(dev.vkCmdBindPipeline,cmd,1u,alt);
-    dev.run_dispatch(cmd,x,y,4);
+    dev.run_dispatch(cmd,x,y,U(verify_width));
     expected=1;
     batch=cmd;
     ++(k==2048 ? up : down);
@@ -238,6 +271,11 @@ static int create(H d,H c,U n,const Compute *info,H cb,H *out){
     auto get=dispatch(d)->lookup;
     auto fn=reinterpret_cast<decltype(&create)>(get(d,"vkCreateComputePipelines"));
     int rc=fn(d,c,n,info,cb,out);
+    if(!rc) {
+        std::lock_guard<std::mutex> guard(lock);
+        for(U j=0;j<n;++j) if(inline_q8::modules.count(info[j].stage.module))
+            inline_q8::pipes[out[j]]=true;
+    }
     if(rc||n!=1||!info->stage.spec)return rc;
     auto spec=*static_cast<const Spec*>(info->stage.spec);
     if (spec.count==2 && spec.bytes==8) drive::create(d,c,*info,cb,*out);
@@ -266,7 +304,7 @@ static int create(H d,H c,U n,const Compute *info,H cb,H *out){
 }
 static H choose_pipeline(H cmd,H p){
     folded_cmd=nullptr;
-    if(!paired || (verify_width!=4 && verify_width!=2))return p;
+    if(!paired || (verify_width!=4 && verify_width!=2 && (verify_width!=8 || std::getenv("ZEN_TEST_MASK_OFF"))))return p;
     std::lock_guard<std::mutex> guard(lock);
     auto it=pipelines.find(p);
     if(it==pipelines.end())return p;
@@ -287,6 +325,7 @@ static U groups(H cmd,U x){
 static void destroy(H d,H p,H cb){
     auto fn=reinterpret_cast<decltype(&destroy)>(dispatch(d)->lookup(d,"vkDestroyPipeline"));
     std::lock_guard<std::mutex> guard(lock);
+    inline_q8::pipes.erase(p);
     auto alt=drive::pipelines.find(p);
     if (alt!=drive::pipelines.end()) { fn(d,alt->second,cb); drive::pipelines.erase(alt); }
     auto it=pipelines.find(p);

@@ -253,6 +253,56 @@ __kernel void four_coarse(__global const uint2 *bits, __global const half *scale
         if(!i) vstore4(y,r/4,out+c*V);
     }
 }
+inline int8 eight_dot(uint q, uint8 x, int8 acc) {
+    const uint lut=0xaee95217u;
+    uint a=__builtin_amdgcn_perm(lut,lut,q&0x03030303u);
+    #pragma unroll
+    for (int c=0;c<8;++c) acc[c]=dot_unpacked(a,x[c],acc[c]);
+    return acc;
+}
+
+#pragma OPENCL FP_CONTRACT OFF
+inline float8 project_eight(__global const uint2 *bits, __global const half *scales,
+                            __global const uint8 *qx, __global const float *dx,
+                            int r, int i) {
+    uint2 q=bits[r*L+i];
+    float scale=vload_half(r*L+i,scales);
+    // Each uint8 holds 32 packed bytes from one activation.
+    uint8 x0=qx[i], x1=qx[i+L], x2=qx[i+2*L], x3=qx[i+3*L];
+    uint8 x4=qx[i+4*L], x5=qx[i+5*L], x6=qx[i+6*L], x7=qx[i+7*L];
+    #define COLUMN(k) (uint8)(x0.k,x1.k,x2.k,x3.k,x4.k,x5.k,x6.k,x7.k)
+    int8 a=eight_dot(q.x,COLUMN(s0),(int8)0);
+    int8 b=eight_dot(q.y,COLUMN(s1),(int8)0);
+    a=eight_dot(q.x>>2,COLUMN(s2),a);
+    b=eight_dot(q.y>>2,COLUMN(s3),b);
+    a=eight_dot(q.x>>4,COLUMN(s4),a);
+    b=eight_dot(q.y>>4,COLUMN(s5),b);
+    a=eight_dot(q.x>>6,COLUMN(s6),a);
+    b=eight_dot(q.y>>6,COLUMN(s7),b);
+    #undef COLUMN
+    float8 d=(float8)(dx[i],dx[i+L],dx[i+2*L],dx[i+3*L],
+                      dx[i+4*L],dx[i+5*L],dx[i+6*L],dx[i+7*L]);
+    return convert_float8(a+b)*(d*scale);
+}
+
+__attribute__((reqd_work_group_size(32,1,1)))
+__kernel void eight_coarse(__global const uint2 *bits, __global const half *scales,
+                           __global const uint8 *qx, __global const float *dx,
+                           __global float *out) {
+    int i=get_local_id(0), r=4*get_group_id(0);
+    float8 sum[4];
+    #pragma unroll
+    for(int j=0;j<4;++j) sum[j]=project_eight(bits,scales,qx,dx,r+j,i);
+    #pragma unroll
+    for(int j=0;j<4;++j) sum[j]+=project_eight(bits,scales,qx,dx,r+j,i+32);
+    #pragma unroll
+    for(int c=0;c<8;++c) {
+        float4 y;
+        #pragma unroll
+        for(int j=0;j<4;++j) y[j]=project_sum(sum[j][c],i);
+        if(!i) vstore4(y,r/4,out+c*V);
+    }
+}
 #pragma OPENCL FP_CONTRACT DEFAULT
 __kernel void four_maxima(__global const float *y,__global float *m,__global uint *ids) {
     int c=get_group_id(1); y+=c*V; m+=c*(V/256); ids+=c*(V+1);
@@ -381,6 +431,20 @@ __kernel void proposal_win(__global const float *scores, __global const uint *id
     uint i=get_local_id(0), id=ids[i+1];
     __local float val[256];
     __local uint ix[256];
+    const float own=scores[id];
+    argmax256(own,id,val,ix,out);
+#ifdef ZEN_ADAPTIVE
+    // Only a ranking signal over the same 256 entries used for draft selection.
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float top=val[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    val[i]=exp(own-top);
+    for(uint j=128;j;j>>=1) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if(i<j) val[i]+=val[i+j];
+    }
+    if(!i) out[1]=as_uint(1.f/val[0]);
+#else
     if(!i) out[1]=256;
-    argmax256(scores[id],id,val,ix,out);
+#endif
 }

@@ -2,6 +2,8 @@
 import atexit
 import ctypes as c
 import json
+import math
+import secrets
 import os
 import sys
 from pathlib import Path
@@ -38,11 +40,40 @@ print("OpenCL", device.board_name_amd, file=sys.stderr, flush=True)
 ctx = cl.Context([device])
 queue = cl.CommandQueue(ctx)
 os.environ.update(ZEN_CURRENT_GRAPH="1", ZEN_COPY_EDGES="1", ZEN_SDMA="1")
+if os.environ.get("ZEN_Q6_DECODE") == "1":
+    os.environ.update(ZEN_PIER_DENSE="1", ZEN_PIER_MOE="1", ZEN_PIER_GLU="1")
 loader = os.add_dll_directory(str(lib))
 trunk = c.CDLL(str(build / "trunk.dll"))
+window = int(os.environ.get("ZEN_CONTEXT", "4096"))
+requested_width = int(os.environ.get("ZEN_MAX_VERIFY", "4"))
+if requested_width not in (4, 8):
+    raise ValueError("Maximum verification width must be 4 or 8")
+if requested_width == 8 and not hasattr(trunk, "pi_max_verify"):
+    raise RuntimeError("Rebuild the Zen profile to enable eight-row verification")
+os.environ["ZEN_VERIFY8"] = str(int(requested_width == 8))
+if window != 4096:
+    if not hasattr(trunk, "configure_context"):
+        raise RuntimeError("Rebuild the Zen profile to enable long context")
+    if not trunk.configure_context(window):
+        raise ValueError(f"Unsupported context size {window}")
 trunk.pi_pack.argtypes = [c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p]
 trunk.pi_pack.restype = None
-program = cl.Program(ctx, (ROOT / "native/head.cl").read_text(encoding="utf8")).build()
+temperature = float(os.environ.get("ZEN_TEMPERATURE", 0))
+if not math.isfinite(temperature) or temperature < 0:
+    raise ValueError("Temperature must be finite and nonnegative")
+source = (ROOT / "native/head.cl").read_text(encoding="utf8")
+lookahead = None
+if os.environ.get("ZEN_ADAPTIVE") == "1":
+    if window == 4096:
+        from policy import DraftBudget
+        lookahead = DraftBudget()
+        os.environ["ZEN_PIN_PAIR"] = "1"
+        source = "#define ZEN_ADAPTIVE\n" + source
+    else:
+        print("Using the history policy for long context.", file=sys.stderr)
+if temperature:
+    source += "\n" + (ROOT / "native/sample.cl").read_text(encoding="utf8")
+program = cl.Program(ctx, source).build()
 coarse, maxima = program.coarse, program.maxima
 select_rows, refine = program.select_rows, program.refine
 mf = cl.mem_flags
@@ -67,6 +98,11 @@ for start in range(0, vocab, 8192):
                         dst_offset=start*data.strides[0]).wait()
 mapped.base.release(queue).wait()
 del mapped, raw, data, scales, high, stage
+if temperature:
+    # Full-vocabulary scans must not stream 485 MiB per step over PCIe.
+    device_codes = cl.Buffer(ctx, resident, vocab * 2048)
+    cl.enqueue_copy(queue, device_codes, lo, byte_count=vocab * 2048).wait()
+    lo = device_codes
 
 
 trunk.forward.argtypes = [c.c_void_p, c.c_int, c.c_bool, c.c_bool]
@@ -100,6 +136,9 @@ if code:
 trunk.report_costs.restype = trunk.cache_report.restype = None
 trunk.report_draft.restype = trunk.close_pool.restype = None
 atexit.register(trunk.close_pool)
+max_verify = trunk.pi_max_verify() if requested_width == 8 else 4
+if max_verify < requested_width:
+    print("Using four verification rows to fit the long-context expert cache", file=sys.stderr)
 
 x = cl.Buffer(ctx, mf.READ_ONLY, 4096 * 4)
 y = cl.Buffer(ctx, mf.READ_WRITE, vocab * 4)
@@ -112,6 +151,9 @@ def forward(ids, reset):
     ptr = trunk.forward(ids.ctypes.data, ids.size, reset, True)
     if not ptr:
         raise RuntimeError("missing final activation")
+    if reset and max_verify == 8 and os.environ.get("ZEN_WARM_VERIFY") == "1":
+        if trunk.pi_warm_verify() < 0:
+            raise RuntimeError("Verification warmup could not restore the prompt")
     return np.ctypeslib.as_array(ptr, shape=(2048,))
 
 
@@ -119,6 +161,11 @@ winner = program.winner
 indices = cl.Buffer(ctx, mf.READ_WRITE, 256*4)
 token = cl.Buffer(ctx, mf.WRITE_ONLY, 8)
 one = np.empty(2, np.uint32)
+draft_signal = one.view(np.float32)
+
+
+def draft_mass():
+    return float(draft_signal[1])
 
 # Every projection uses the same buffers on one in-order queue.
 qx = cl.Buffer(ctx, mf.READ_WRITE, 4096)
@@ -154,7 +201,9 @@ trunk.draft.restype = trunk.forward.restype
 for name in ("forward", "draft"):
     original, cached = getattr(trunk, name), getattr(trunk, "pi_" + name)
     cached.argtypes, cached.restype = original.argtypes, original.restype
-    setattr(trunk, name, cached)
+    # A standalone prefill benchmark excludes MTP setup as before.
+    if os.environ.get("ZEN_PREFILL_ONLY") != "1":
+        setattr(trunk, name, cached)
 trunk.pi_direct.argtypes = trunk.forward.argtypes[:2]
 trunk.pi_direct.restype = trunk.next_draft.restype = trunk.forward.restype
 trunk.pi_template.restype = c.c_char_p
@@ -184,6 +233,8 @@ def coarse_scores(hidden):
 
 
 def propose(pending, reset):
+    if sampler:
+        sampler.draft_position = sampler.position
     ids = np.ascontiguousarray(pending, dtype=np.int32)
     ptr = trunk.draft(ids.ctypes.data, ids.size, reset)
     if not ptr:
@@ -192,6 +243,8 @@ def propose(pending, reset):
 
 
 def project(hidden, compact):
+    if sampler and compact:
+        return sampler.pick(hidden.ctypes.data_as(trunk.forward.restype), 1, sampler.position)[0]
     upload = coarse_scores(hidden)
     launch(queue, maxima, (vocab,), (256,))
     launch(queue, select_rows, (65536,), (256,))
@@ -210,14 +263,14 @@ def finish_scores(compact):
 
 
 # Dedicated main-head bindings leave both the MTP head and pair path intact.
-four_x = cl.Buffer(ctx, mf.READ_ONLY, 4 * 2048 * 4)
-four_qx = cl.Buffer(ctx, mf.READ_WRITE, 4 * 2048)
-four_dx = cl.Buffer(ctx, mf.READ_WRITE, 4 * 64 * 4)
-four_y = cl.Buffer(ctx, mf.READ_WRITE, 4 * vocab * 4)
-four_m = cl.Buffer(ctx, mf.READ_WRITE, 4 * (vocab // 256) * 4)
-four_ids = cl.Buffer(ctx, mf.READ_WRITE, 4 * (vocab + 1) * 4)
-four_indices = cl.Buffer(ctx, mf.READ_WRITE, 4 * 256 * 4)
-four_token = cl.Buffer(ctx, mf.WRITE_ONLY, 4 * 2 * 4)
+four_x = cl.Buffer(ctx, mf.READ_ONLY, max_verify * 2048 * 4)
+four_qx = cl.Buffer(ctx, mf.READ_WRITE, max_verify * 2048)
+four_dx = cl.Buffer(ctx, mf.READ_WRITE, max_verify * 64 * 4)
+four_y = cl.Buffer(ctx, mf.READ_WRITE, max_verify * vocab * 4)
+four_m = cl.Buffer(ctx, mf.READ_WRITE, max_verify * (vocab // 256) * 4)
+four_ids = cl.Buffer(ctx, mf.READ_WRITE, max_verify * (vocab + 1) * 4)
+four_indices = cl.Buffer(ctx, mf.READ_WRITE, max_verify * 256 * 4)
+four_token = cl.Buffer(ctx, mf.WRITE_ONLY, max_verify * 2 * 4)
 four_host = np.empty((4, 2), np.uint32)
 four_quant = cl.Kernel(program, 'quantize_x')
 four_quant.set_args(four_x, four_qx, four_dx)
@@ -279,23 +332,104 @@ _four_plan = _plan(four_x, four_token, four_host,
     (four_select, 65536, 256, 4),
     (four_refine, 65536, 64, 4),
     (four_win, 256, 256, 4))
+if max_verify == 8 and not temperature:
+    eight_host = np.empty((8, 2), np.uint32)
+    eight_coarse = program.eight_coarse
+    eight_coarse.set_args(hi, scale, four_qx, four_dx, four_y)
+    _eight_plan = _plan(four_x, four_token, eight_host,
+        (four_quant, 512, 64, 1),
+        (eight_coarse, vocab//4*32, 32, 1),
+        (four_max, vocab, 256, 8),
+        (four_select, 65536, 256, 8),
+        (four_refine, 65536, 64, 8),
+        (four_win, 256, 256, 8))
 _issue = trunk.pi_issue
 _issue.argtypes = [c.POINTER(_Plan), c.POINTER(c.c_float)]
 _issue.restype = c.c_int
 
 
+class Sampler:
+    """Position-indexed Gumbel-max, shared by MTP and target verification."""
+    def __init__(self, temp, seed):
+        self.temperature = temp
+        self.seed = seed
+        self.position = 0
+        self.draft_position = 0
+        self.share = True
+        self.shortlist = True
+        self.x = cl.Buffer(ctx, mf.READ_ONLY, 8 * 8192)
+        self.y = cl.Buffer(ctx, mf.READ_WRITE, 8 * vocab * 4)
+        self.values = cl.Buffer(ctx, mf.READ_WRITE, 8 * 256 * 8)
+        self.ids = cl.Buffer(ctx, mf.READ_WRITE, 8 * 256 * 4)
+        self.out = cl.Buffer(ctx, mf.WRITE_ONLY, 8 * 8)
+        self.partial, self.final = program.draw_partial, program.draw_final
+        self.final.set_args(self.values, self.ids, self.out)
+        self.plans = {}
+        self.draft = program.draft_draw
+        self.draft_plan = _plan(x, token, one,
+            (quantize_x, 64, 64, 1),
+            (proposal_screen, vocab//4*32, 32, 1),
+            (proposal_pick, 16384, 256, 1),
+            (refine, 256*64, 64, 1),
+            (self.draft, 256, 256, 1))
+
+    def propose(self, ptr):
+        pos = self.draft_position
+        self.draft_position += 1
+        if not self.shortlist:
+            return self.pick(ptr, 1, pos)[0]
+        self.draft.set_args(y, selected, token, np.float64(self.temperature),
+                            np.uint64(self.seed), np.uint64(pos))
+        rc = _issue(self.draft_plan, ptr)
+        if rc:
+            raise RuntimeError(f"OpenCL sampled proposal failed ({rc})")
+        return int(one[0])
+
+    def pick(self, ptr, width, position):
+        if width not in self.plans:
+            host = np.empty((width, 2), np.uint32)
+            # Two four-row tiles avoid register spills in an eight-row wave.
+            tile = min(4, width)
+            head = cl.Kernel(program, f"logits_{tile}")
+            head.set_args(lo, scale, self.x, self.y)
+            plan = _plan(self.x, self.out, host, (head, vocab*32, 32, width//tile),
+                         (self.partial, 65536, 256, width), (self.final, 256, 256, width))
+            self.plans[width] = head, host, plan
+        head, host, plan = self.plans[width]
+        self.partial.set_args(self.y, self.values, self.ids, np.float64(self.temperature),
+                              np.uint64(self.seed), np.uint64(position))
+        rc = _issue(plan, ptr)
+        if rc:
+            raise RuntimeError(f"OpenCL sampling failed ({rc})")
+        result = host[:, 0].tolist()
+        if max(result) >= vocab:
+            raise RuntimeError("No finite logits")
+        return result
+
+
+sampler = None
+if temperature:
+    seed = int(os.environ["ZEN_SEED"]) if "ZEN_SEED" in os.environ else secrets.randbits(64)
+    if not 0 <= seed < 2**64:
+        raise ValueError("Seed must fit in uint64")
+    sampler = Sampler(temperature, seed)
+
+
 def issue_draft(ptr):
+    if sampler and sampler.share:
+        return sampler.propose(ptr)
     rc = _issue(_draft_plan, ptr)
     if rc:
         raise RuntimeError(f"OpenCL proposal failed ({rc})")
     return int(one[0])
 
 
-def issue_four(ptr):
-    rc = _issue(_four_plan, ptr)
+def issue_wide(ptr, width):
+    plan, results = (_four_plan, four_host) if width == 4 else (_eight_plan, eight_host)
+    rc = _issue(plan, ptr)
     if rc:
         raise RuntimeError(f"OpenCL verification failed ({rc})")
-    for result in four_host:
+    for result in results:
         one[:] = result
         yield int(one[0])
 
@@ -304,8 +438,15 @@ def verify(batch, width, direct):
     ptr = trunk.pi_direct(batch, width) if direct else trunk.forward(batch, width, False, False)
     if not ptr:
         raise RuntimeError("batch verification")
-    if width == 4:
-        yield from issue_four(ptr)
+    yield from verified_scores(ptr, width)
+
+
+def verified_scores(ptr, width):
+    if sampler:
+        yield from sampler.pick(ptr, width, sampler.position)
+        return
+    if width in (4, 8):
+        yield from issue_wide(ptr, width)
         return
     rows = np.ctypeslib.as_array(ptr, shape=(2, 2048))
     # Keep B/3316's paired head. Stop refining as soon as a draft fails.

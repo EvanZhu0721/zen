@@ -52,6 +52,7 @@ static void init() {
     U value;
     std::memcpy(&value,y,4);
     wide=value==0xbd9357d1u;
+    inline_q8::wide=wide;
     GGML_ASSERT(wide || value==0xbd9357d2u);
     U sizes[]={7,13*42};
     sets=make("vkCreateDescriptorPool",Pool{{33},0,42,1,sizes});

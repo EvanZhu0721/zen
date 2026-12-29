@@ -1,6 +1,6 @@
 """CPU-only checks. No model, GPU driver, native build or Python packages needed."""
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import itertools
 import re
@@ -11,15 +11,95 @@ import unittest
 from unittest.mock import patch
 
 from build import NATIVE
-from chain import generate
+from chain import LONG_WINDOW, WINDOW, generate
 from native.kernels import shader
-from policy import choose
+from policy import DraftBudget, allow_eight, choose
 from proposals import ScribeCopies
 import weights
-from zen import prefill, reply
+from zen import main, prefill, reply
 
 
 class PrefillTests(unittest.TestCase):
+    def test_sampling_arguments(self):
+        base = ["zen.py", "--model", "model", "--runtime", "runtime", "--check"]
+        for opt, value in (("-t", "-0.5"), ("-t", "inf"), ("-t", "nan"), ("--seed", "-1"),
+                           ("--seed", str(2**64)), ("--max-verify", "7")):
+            with patch("sys.argv", base + [opt, value]), redirect_stderr(StringIO()), \
+                 self.assertRaises(SystemExit) as stop:
+                main()
+            self.assertEqual(stop.exception.code, 2)
+        with patch("sys.argv", base + ["-t", "0.7", "--seed", str(2**64-1), "--max-verify", "8"]), \
+             patch("zen.check"), patch.dict("os.environ"), redirect_stdout(StringIO()):
+            main()
+
+    def test_q6_decode_is_opt_in(self):
+        import os
+        base = ["zen.py", "--model", "model", "--runtime", "runtime", "--check"]
+        for opts in ([], ["--q6-decode"]):
+            with patch("sys.argv", base + opts), patch("zen.check"), patch.dict(os.environ), redirect_stdout(StringIO()):
+                os.environ.pop("ZEN_Q6_DECODE", None)
+                main()
+                self.assertEqual(os.environ.get("ZEN_Q6_DECODE"), "1" if opts else None)
+
+    def test_context_budget(self):
+        args = ["zen.py", "--model", "model", "--runtime", "runtime", "--check", "-n", "8200"]
+        with patch("sys.argv", args), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            main()
+        for size in ("128k", "131072", "256K", "262144", "270336"):
+            with patch("sys.argv", args + ["--context", size]), patch("zen.check"), redirect_stdout(StringIO()):
+                main()
+
+    def test_prefetch_requires_swell(self):
+        args = ["zen.py", "--model", "model", "--runtime", "runtime", "--expert-prefetch", "lend"]
+        with patch("sys.argv", args), redirect_stderr(StringIO()) as error:
+            with self.assertRaises(SystemExit) as stop:
+                main()
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("--expert-prefetch requires --profile swell", error.getvalue())
+
+    def test_swell_reserve(self):
+        import os
+        args = ["zen.py", "--model", "model", "--runtime", "runtime", "--check"]
+        with patch("sys.argv", args + ["--profile", "swell", "--reserve-mib", "6912"]), \
+             patch("zen.check"), patch.dict(os.environ), redirect_stdout(StringIO()):
+            main()
+            self.assertEqual(os.environ["ZEN_RESERVE_MIB"], "6912")
+        for flags in (["--reserve-mib", "6912"], ["--profile", "swell", "--reserve-mib", "3000"],
+                      ["--profile", "swell", "--reserve-mib", "3072", "--context", "256k"],
+                      ["--profile", "swell", "--reserve-mib", "8193"]):
+            with patch("sys.argv", args + flags), redirect_stderr(StringIO()) as errors, \
+                 self.assertRaises(SystemExit):
+                main()
+            self.assertIn("--reserve-mib requires", errors.getvalue())
+
+    def test_prefix_cache_mode(self):
+        import os
+        args = ["zen.py", "--model", "model", "--runtime", "runtime", "hello"]
+        for flags, expected in (([], "1"), (["--no-prefix-cache"], "0")):
+            with patch("sys.argv", args + flags), patch("zen.check"), patch.dict(os.environ), \
+                 patch.dict("sys.modules", backend=SimpleNamespace(trunk=None)), \
+                 patch("zen.render_template"), patch("zen.reply"):
+                main()
+                self.assertEqual(os.environ["Q6_PI_CACHE"], expected)
+        with patch("sys.argv", args + ["--warm-verify", "--max-verify", "8", "--no-prefix-cache"]), \
+             redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit):
+            main()
+        self.assertIn("requires the prefix cache", errors.getvalue())
+
+    def test_long_prompt_file(self):
+        from pathlib import Path
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "prompt.txt"
+            text = "长文\n" * 16000
+            path.write_text(text, encoding="utf-8-sig")
+            args = ["zen.py", "--model", "model", "--runtime", "runtime", "--context", "128k",
+                    "--prompt-file", str(path)]
+            with patch("sys.argv", args), patch("zen.check"), patch.dict("os.environ"), \
+                 patch.dict("sys.modules", backend=SimpleNamespace(trunk=None)), \
+                 patch("zen.render_template"), patch("zen.reply") as respond:
+                main()
+            self.assertEqual(respond.call_args.args[2], [{"role": "user", "content": text}])
+
     def test_fresh_forward_timing(self):
         def encode(text, size, ids, capacity):
             ids[2559] = 9
@@ -70,6 +150,7 @@ class ScriptedBackend:
     """Script verifier rows to exercise the real host control flow."""
     def __init__(self, hits):
         self.trunk = self
+        self.window = WINDOW
         self.hits = iter(hits)
         self.widths = []
         self.trims = []
@@ -116,6 +197,43 @@ class ScriptedBackend:
 
 
 class ChainTests(unittest.TestCase):
+    def test_stop_after_each_observed_draft(self):
+        for signals, width in (([.25], 2), ([.98, .2], 2), ([.98, .98, .1], 2), ([.98] * 3, 4)):
+            b = ScriptedBackend([0])
+            b.stop = 901
+            b.lookahead = DraftBudget()
+            it = iter(signals)
+            b.draft_mass = it.__next__
+            self.assertEqual(list(generate(b, list(range(20)), 6, [])), [100, 901])
+            self.assertEqual(list(it), [])
+            self.assertEqual(b.widths, [width])
+            self.assertEqual(b.trims, [width - 1])
+
+    def test_early_stop_consumes_only_emitted_draws(self):
+        for mass, width in ((.25, 2), (.98, 4)):
+            b = ScriptedBackend([0])
+            b.sampler = SimpleNamespace(position=9)
+            b.stop = 901
+            b.lookahead = DraftBudget()
+            b.draft_mass = lambda: mass
+            self.assertEqual(list(generate(b, list(range(20)), 6, [])), [100, 901])
+            self.assertEqual(b.widths, [width])
+            self.assertEqual(b.sampler.position, 11)
+
+    def test_cost_and_remaining_budget_affect_cutoff(self):
+        self.assertTrue(DraftBudget(quad=50).stop(1, .95, 8))
+        self.assertFalse(DraftBudget(quad=5).stop(1, .25, 8))
+        self.assertFalse(DraftBudget().stop(1, .55, 4))
+        self.assertTrue(DraftBudget().stop(1, .55, 3))
+
+    def test_direct_copy_needs_no_confidence_read(self):
+        b = ScriptedBackend([0])
+        b.stop = 901
+        b.lookahead = DraftBudget()
+        b.piece = lambda i: b"<x>" if i == 100 else b"x"
+        self.assertEqual(list(generate(b, [100, 4, 5, 6, 7, 8], 6, [])), [100, 901])
+        self.assertEqual(b.direct, [True])
+
     def test_switches_and_rollbacks(self):
         b = ScriptedBackend([0] * 8 + [1] * 8 + [3])
         history = []
@@ -132,7 +250,7 @@ class ChainTests(unittest.TestCase):
         out = list(generate(b, [100, 4, 5, 6, 7, 8], 2, []))
         self.assertEqual(b.direct, [True])
         self.assertEqual(out, [100, 901])
-        self.assertEqual(b.trims, [3])
+        self.assertEqual(b.trims, [1])
 
     def test_utf8_reply(self):
         b = ScriptedBackend([3])
@@ -156,19 +274,102 @@ class ChainTests(unittest.TestCase):
         b = ScriptedBackend([3])
         history = []
         self.assertEqual(list(generate(b, [1] * 12, 2, history)), [100, 200])
-        self.assertEqual(history, [(3, 1)])
-        self.assertEqual(b.trims, [3])
+        self.assertEqual(history, [(1, 1)])
+        self.assertEqual(b.trims, [1])
+
+    def test_short_tail_never_requests_a_third_row(self):
+        for limit in (2, 3):
+            b = ScriptedBackend([1])
+            b.next_draft = lambda token: self.fail("draft past useful width")
+            self.assertEqual(list(generate(b, [1] * 12, limit, [])), [100, 200, 901][:limit])
+            self.assertEqual(b.widths, [2])
+
+    def test_superseded_stream_does_not_consume_a_sample(self):
+        for taken in (1, 2):
+            for width in (4, 8):
+                b = ScriptedBackend([3, 3])
+                b.sampler = SimpleNamespace(position=0)
+                b.max_verify = width
+                left = generate(b, [1] * 12, 9, [])
+                list(itertools.islice(left, taken))
+                right = generate(b, [2] * 12, 5, [])
+                self.assertEqual(next(right), 100)
+                seen = b.widths.copy()
+                with self.assertRaisesRegex(RuntimeError, "superseded"):
+                    next(left)
+                self.assertEqual(b.widths, seen)
+                self.assertEqual(b.sampler.position, taken + 1)
+                self.assertEqual(len(list(right)), 4)
+                self.assertEqual(b.sampler.position, taken + 5)
 
     def test_stop_and_context(self):
         b = ScriptedBackend([3])
         b.stop = 201
         self.assertEqual(list(generate(b, [1] * 12, 6, [])), [100, 200, 201])
-        self.assertEqual(b.trims, [2])
+        self.assertEqual(b.widths, [2])
+        self.assertEqual(b.trims, [])
         b = ScriptedBackend([1])
         self.assertEqual(list(generate(b, [1] * 4094, 2, [])), [100, 200])
         self.assertEqual(b.widths, [2])
         with self.assertRaises(ValueError):
             list(generate(b, [1] * 4094, 3, []))
+
+    def test_stop_seals_a_draft(self):
+        for stop, width in ((200, 2), (201, 2), (202, 4)):
+            b = ScriptedBackend([3])
+            b.max_verify = 8
+            b.stop = stop
+            b.next_draft = lambda t: self.fail("called after stop") if t == stop else t+1
+            with patch("chain.ScribeCopies.extend", side_effect=AssertionError("extended stop")):
+                out = list(generate(b, [1]*12, 12, [(3, 3)]*2))
+            self.assertEqual(out[-1], stop)
+            self.assertEqual(b.widths, [width])
+
+    def test_ambiguous_copy_and_promotion(self):
+        copies = ScribeCopies(12, bytes, tuple)
+        copies.update(list(range(12)) + list(range(5)))
+        self.assertEqual(copies.extend([5, 6, 7]), (8, 9, 10, 11))
+        copies.update(list(range(12)) + list(range(8)) + [1]*4 + list(range(5)))
+        self.assertIsNone(copies.extend([5, 6, 7]))
+        self.assertFalse(allow_eight([(3, 3)]))
+        self.assertTrue(allow_eight([(3, 3)]*2))
+        self.assertFalse(allow_eight([(7, 3)] + [(3, 3)]*2))
+        self.assertTrue(allow_eight([(7, 3)] + [(3, 3)]*8))
+
+    def test_eight_rows_roll_back_at_first_mismatch(self):
+        for hits in range(8):
+            b = ScriptedBackend([hits])
+            b.max_verify = 8
+            b.sampler = SimpleNamespace(position=11)
+            history = [(3, 3)]*2
+            with patch("chain.ScribeCopies.extend", return_value=(203, 204, 205, 206)):
+                stream = generate(b, [1]*12, 9, history)
+                out = list(itertools.islice(stream, hits+2))
+            self.assertEqual(b.widths, [8])
+            self.assertEqual(out, [100, *range(200, 200+hits), 901])
+            self.assertEqual(b.sampler.position, 11+len(out))
+            self.assertEqual(b.trims, [7-hits] if hits < 7 else [])
+            self.assertEqual(history[-1], (7, hits))
+
+    def test_copied_stop_or_short_budget_cannot_widen(self):
+        for stop, limit in ((202, 12), (203, 12), (204, 12), (206, 12), (-1, 8)):
+            b = ScriptedBackend([3])
+            b.max_verify = 8
+            b.stop = stop
+            with patch("chain.ScribeCopies.opening", return_value=(200, 201, 202)), \
+                 patch("chain.ScribeCopies.extend", return_value=(203, 204, 205, 206)):
+                list(itertools.islice(generate(b, [1]*12, limit, [(3, 3)]*2), 3))
+            self.assertEqual(b.direct, [True])
+            self.assertEqual(b.widths, [4])
+
+    def test_long_window_tail(self):
+        b = ScriptedBackend([1])
+        b.window = LONG_WINDOW
+        prompt = [1] * (LONG_WINDOW - 2)
+        self.assertEqual(list(generate(b, prompt, 2, [])), [100, 200])
+        self.assertEqual(b.widths, [2])
+        with self.assertRaises(ValueError):
+            list(generate(b, prompt, 3, []))
 
 
 class LayoutTests(unittest.TestCase):

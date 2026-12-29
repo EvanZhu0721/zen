@@ -1,12 +1,13 @@
 #pragma once
-extern int verify_width, verify_limit;
+extern int verify_width, verify_limit, context_window;
+extern bool wide_verification;
 #include "layer.hpp"
 #include "ggml-alloc.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
-extern bool replay_decode;
+extern bool replay_decode, verify_pair;
 extern int draft_width;
 void pi_read_complete();
 void queue_hidden(ggml_backend_t gpu, ggml_tensor * t);
@@ -106,11 +107,11 @@ struct Plan {
     }
 };
 
-std::vector<Plan> plans, drafts[9];
+std::vector<Plan> plans, wide_plans, pair_plans, drafts[9];
 struct DraftStats {
     unsigned warm=0, recorded=0, rejected=0, hits=0;
 };
-DraftStats draft_stats[9], trunk_unused;
+DraftStats draft_stats[9], trunk_stats[9];
 unsigned long long warmed, recorded, rejected, hits, tail_hits, read_hits;
 
 ggml_status compute_reusable(ggml_backend_t gpu, ggml_cgraph * g, int split, uint64_t uid, bool tail,
@@ -119,8 +120,9 @@ ggml_status compute_reusable(ggml_backend_t gpu, ggml_cgraph * g, int split, uin
                                 !std::getenv("GGML_VK_SERIALIZE_SUBMISSIONS");
     if (!allowed || !uid || replay_vk::devices.empty())
         return ggml_backend_graph_compute_async(gpu, g);
-    auto & bank = draft_width ? drafts[draft_width-1] : plans;
-    auto & stats = draft_width ? draft_stats[draft_width-1] : trunk_unused;
+    auto & bank = draft_width ? drafts[draft_width-1] : (verify_pair && verify_width == 8 ? wide_plans :
+        verify_pair && verify_width == 2 && std::getenv("ZEN_PIN_PAIR") ? pair_plans : plans);
+    auto & stats = draft_width ? draft_stats[draft_width-1] : trunk_stats[verify_width];
     if (int(bank.size()) <= split) bank.resize(split + 1);
     auto & p = bank[split];
     const bool fresh = !p.gpu;
@@ -143,7 +145,7 @@ ggml_status compute_reusable(ggml_backend_t gpu, ggml_cgraph * g, int split, uin
         p.discard();
         auto status = ggml_backend_graph_compute(p.gpu, g);
         if (status == GGML_STATUS_SUCCESS) p.remember(g, uid);
-        if (draft_width) ++stats.warm; else ++warmed;
+        ++stats.warm; if (!draft_width) ++warmed;
         return status;
     }
     if (changed) {
@@ -158,6 +160,7 @@ ggml_status compute_reusable(ggml_backend_t gpu, ggml_cgraph * g, int split, uin
             ++stats.hits;
             return GGML_STATUS_SUCCESS;
         }
+        ++stats.hits;
         read_hits += read_done;
         ++hits;
         tail_hits += tail;
@@ -193,20 +196,31 @@ ggml_status compute_reusable(ggml_backend_t gpu, ggml_cgraph * g, int split, uin
             // This evaluation already produced its output. Use the settled
             // storage for the normal capture attempt on the next evaluation.
             p.remember(g, uid);
-            if (draft_width) ++stats.warm; else ++warmed;
+            ++stats.warm; if (!draft_width) ++warmed;
             return status;
         }
         p.disabled = true;
-        if (draft_width) ++stats.rejected; else ++rejected;
+        ++stats.rejected; if (!draft_width) ++rejected;
     } else {
         read_done = p.event != nullptr;
-        if (draft_width) ++stats.recorded; else ++recorded;
+        ++stats.recorded; if (!draft_width) ++recorded;
     }
     return status;
 }
 }
 
+void pi_drop_wide_plans() {
+    for (auto * bank : {&wide_plans, &pair_plans}) {
+        for (auto & p : *bank) if (p.gpu) {
+            p.discard();
+            ggml_backend_free(p.gpu);
+        }
+        bank->clear();
+    }
+}
+
 void replace_compute(ggml_backend_sched_t sched) {
+    pi_drop_wide_plans();
     for (auto & p : plans) {
         p.discard();
         p.nodes.clear();
@@ -236,7 +250,13 @@ extern "C" __declspec(dllexport) void report_draft() {
                      i+1,s.warm,s.recorded,s.rejected,s.hits);
     }
 }
+extern "C" __declspec(dllexport) unsigned pi_replay_count(int width, int counter) {
+    if (width < 1 || width > 8) return 0;
+    const auto & s = trunk_stats[width];
+    return counter == 0 ? s.warm : counter == 1 ? s.recorded : counter == 2 ? s.rejected : s.hits;
+}
 void release_replay() {
+    pi_drop_wide_plans();
     reset_draft_replay();
     for (auto & bank : drafts) {
         for (auto & p : bank) if (p.gpu) ggml_backend_free(p.gpu);
@@ -304,4 +324,9 @@ size_t pi_workspace(ggml_backend_sched_t s) {
     size_t bytes = 0;
     for (int i=0; i<s->n_backends; ++i) bytes += ggml_gallocr_get_buffer_size(s->galloc, i);
     return bytes;
+}
+
+bool pi_capacity_ok(int width) {
+    for (auto n : replay_vk::cache::capacities) if (n < 8u*width) return false;
+    return true;
 }

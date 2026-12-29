@@ -17,6 +17,12 @@ emit("part", "SIDE", [0, 1]);
 emit("pi_store");
 emit("compose");
 emit("fjord_up");
+const pack = fs.readFileSync(path.join(__dirname, "fjord_pack.comp"), "utf8");
+const gate = fs.readFileSync(path.join(__dirname, "expert_glu.comp"), "utf8");
+const common = pack.slice(pack.indexOf("const uint SIGN"), pack.indexOf("uint inverseScale"))
+             + pack.slice(pack.indexOf("float sigmoidDenominator"), pack.indexOf("void main()"));
+const words = glslang.compileGLSL(gate.replace("// SHARED_GATE", common), "compute");
+console.log("static const unsigned expert_glu[] = {" + words.join(",") + "};");
 
 const fjord = ["pack", "expand", "reduce", "publish"].map(name => {
     const src = fs.readFileSync(path.join(__dirname, "fjord_" + name + ".comp"), "utf8");

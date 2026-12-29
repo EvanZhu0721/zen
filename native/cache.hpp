@@ -118,7 +118,7 @@ struct Bank {
     H bulk[3]{}, load[3]{}, checkpoint_load{};
     Range checkpoint_ids{};
     U checkpoint_stride{};
-    H source{}, memory{}, transfer{}, native[3]{};
+    H source{}, memory{}, transfer{}, native[3]{}, transfer8{}, native8[3]{}, transfer2{}, native2[3]{};
     void *mapped{};
     const char *host[3]{};
     Buffer slots{}, meta{};
@@ -150,7 +150,7 @@ static thread_local H bound, scan;
 static thread_local U seen, copied;
 static thread_local bool delta, candidate, aligned;
 struct Counts {
-    U four, params, sets, ranges, alias, candidates, hits[4], gates, missed, partial;
+    U scans, params, sets, ranges, alias, candidates, hits[4], gates, missed, partial;
 };
 static thread_local Counts count;
 
@@ -160,16 +160,20 @@ static void remember(const Write &w) {
     buffers.erase(w.set);
     if (w.type!=7 || !w.buffers) return;
     auto r=w.buffers;
-    if (w.count!=11 && (w.count!=2 || (r[1].size!=32768 && r[1].size!=65536 && r[1].size!=512))) return;
+    if (w.count!=11 && (w.count!=2 || (r[1].size!=32768 && r[1].size!=65536 &&
+        r[1].size!=131072 && r[1].size!=512 && r[1].size!=1024))) return;
     std::copy_n(r,w.count,buffers[w.set].begin());
 }
 
 static bool layout_matches(const Ranges &r) {
     ++count.sets;
-    if (r[1].size!=57344 || r[2].size!=114688 || r[3].size!=512 || r[4].size!=512 ||
-        r[7].size!=32768 || r[8].size!=65536 || r[9].size!=1024) return false;
+    const U n=verify_width, capacity=r[7].size/8192;
+    if ((capacity!=4 && capacity!=8) || capacity<n ||
+        r[1].size!=(2*n-1)*8192 || r[2].size!=(2*n-1)*16384 ||
+        r[3].size!=128*n || r[4].size!=128*n ||
+        r[7].size!=8192*capacity || r[8].size!=16384*capacity || r[9].size!=256*capacity) return false;
     ++count.ranges;
-    if (r[5].buffer!=r[6].buffer || r[5].offset!=r[6].offset+65536) return false;
+    if (r[5].buffer!=r[6].buffer || r[5].offset!=r[6].offset+16384*n) return false;
     ++count.alias;
     return true;
 }
@@ -177,23 +181,23 @@ static bool layout_matches(const Ranges &r) {
 static void push(U off,U size,const void *data) {
     bound=nullptr;
     delta=candidate=false;
-    if (off || !recording || !active || !paired || verify_width!=4) return;
+    if (off || !recording || !active || !paired || (verify_width!=4 && verify_width!=8)) return;
+    const U n = verify_width;
     U p[31];
     if (size==sizeof p) {
         std::memcpy(p,data,sizeof p);
-        if (p[0]==32 && p[1]==4 && p[2]==1) ++count.four;
-        delta=p[0]==32 && p[1]==4 && p[2]==1 && p[3]==16384 && p[7]==128 &&
+        if (p[0]==32 && p[1]==n && p[2]==1) ++count.scans;
+        delta=p[0]==32 && p[1]==n && p[2]==1 && p[3]==4096*n && p[7]==128 &&
               p[8]==4096 && p[10]==128 && p[11]==8192 && p[13]==1 && p[14]==32 &&
-              p[16]==16 && p[19]==1 && p[20]==4 && p[21]==1 &&
+              p[16]==16 && p[19]==1 && (p[20]==4 || p[20]==8) && p[20]>=n && p[21]==1 &&
               p[22]==128 && p[23]==2048 && p[25]==128 && p[26]==4096 &&
               p[28]==1 && p[29]==32;
         if (delta) ++count.params;
     } else if (size==120 && scan) {
         std::memcpy(p,data,size);
-        // K/V are [128, heads, 4, 1]. The two scalar streams each
-        // target a flat 128-float view of the pending gate/beta storage.
-        candidate=p[9]==128 && ((p[0]==8192 && p[10]==16 && p[11]==4) ||
-                  (p[0]==16384 && p[10]==32 && p[11]==4) || p[0]==128);
+        // Narrow writes into a larger replay buffer target a flat view.
+        candidate=(p[0]==2048*n || p[0]==4096*n || p[0]==32*n) &&
+                  (p[9]==p[0] || (p[9]==128 && p[9]*p[10]*p[11]==p[0]));
         aligned=!p[17];
     }
 }
@@ -210,9 +214,9 @@ static bool dispatch_store(H cmd) {
         auto &r=buffers.at(scan);
         auto &copy=it->second;
         // Qwen4exp's output sigmoid can run between the scan and beta.
-        // Its [128,32,4] result looks like a V copy, but Z spans four
-        // 12288-float QKVZ rows and writes to scratch, outside the cache.
-        if (copy[0].size==163840 && copy[1].size==65536 &&
+        // Its result looks like a V copy but writes outside the cache.
+        const U n=verify_width;
+        if (copy[0].size==((n-1)*12288+4096)*4 && copy[1].size==16384*n &&
             copy[1].buffer!=r[7].buffer && copy[1].buffer!=r[8].buffer && copy[1].buffer!=r[9].buffer) {
             ++count.gates;
             return false;
@@ -220,14 +224,18 @@ static bool dispatch_store(H cmd) {
         ++count.candidates;
         for (U side=0;side<4;++side) {
             auto dst=r[side<2 ? 7+side : 9];
-            if (side>=2) { dst.size=512; if (side==3) dst.offset+=512; }
+            // A narrow round uses the beginning of each capacity-sized array.
+            dst.size=r[side+1].size;
+            if (side==0) dst.size=8192*n;
+            if (side==1) dst.size=16384*n;
+            if (side==3) dst.offset+=r[9].size/2;
             if ((seen&(1u<<side)) || !same(copy[0],r[1+side]) || !same(copy[1],dst)) continue;
             // Use the original scan set after GGML's read->write barrier.
             // Leave the graph and allocation lifetimes of all stores intact.
             if (!seen) {
                 issue(dev.vkCmdBindPipeline,cmd,1u,store);
                 issue(dev.vkCmdBindDescriptorSets,cmd,1u,native,0u,1u,&scan,0u,nullptr);
-                dev.run_dispatch(cmd,97u,1u,1u);
+                dev.run_dispatch(cmd,97u*(n/4),1u,1u);
             }
             ++count.hits[side];
             seen|=1u<<side;
@@ -244,12 +252,12 @@ static bool dispatch_store(H cmd) {
     return false;
 }
 static void report() {
-    if (!active || !paired || verify_width!=4) return;
+    if (!active || !paired || (verify_width!=4 && verify_width!=8)) return;
     if (scan && seen) ++count.partial;
-    std::fprintf(stderr,"[hot] %s %u state stores four=%u params=%u sets=%u ranges=%u alias=%u "
+    std::fprintf(stderr,"[hot] %s %u state stores width=%d scans=%u params=%u sets=%u ranges=%u alias=%u "
                  "candidates=%u K/V/G/B=%u/%u/%u/%u gates=%u missed=%u partial=%u\n",
-                 copied && copied==count.four && !count.partial ? "fused" : "matched",
-                 copied,count.four,count.params,count.sets,count.ranges,count.alias,count.candidates,
+                 copied && copied==count.scans && !count.partial ? "fused" : "matched",
+                 copied,verify_width,count.scans,count.params,count.sets,count.ranges,count.alias,count.candidates,
                  count.hits[0],count.hits[1],count.hits[2],count.hits[3],count.gates,count.missed,count.partial);
     count={};
 }
@@ -338,19 +346,37 @@ static void update(H d,U n,const Write *w,U copies,const void *copy) {
 static void push(H cmd,H l,U stages,U off,U size,const void *data) {
     if (drive::skip(cmd,stages,off,size,data)) return;
     auto ctx=dispatch(cmd);
+    inline_q8::use_glu=false;
+    U args[27], rows=paired?U(verify_width):1u;
+    if(inline_q8::precise_gate && active && !off && size==sizeof args &&
+       stages==32 && inline_q8::expands==2u*rows) {
+        std::memcpy(args,data,sizeof args);
+        const U *p=args;
+        if(p[0]==4096u*rows && p[1]==512 && p[2]==512 && p[3]==2 &&
+           p[6]==1 && p[7]==512 && p[8]==4096 && p[10]==1 && p[11]==512 && p[12]==4096 &&
+           p[14]==1 && p[15]==512 && p[16]==4096 && p[18]==8 && p[19]==rows) {
+            if (!inline_q8::glu_op) inline_q8::glu_op=kernel(expert_glu,l);
+            inline_q8::use_glu=true;
+            inline_q8::expands=0;
+            args[4]=inline_q8::wide;
+            data=args;
+        }
+    }
     reinterpret_cast<decltype(&push)>(ctx->vkCmdPushConstants)(cmd,l,stages,off,size,data);
     hot::push(off,size,data);
+    inline_q8::pending=nullptr;
     pushed=cmd;
     eligible=false;
     if((!active && !pi_checkpoint_tail) || off || size!=48) return;
     U p[12];
     std::memcpy(p,data,sizeof p);
+    std::memcpy(inline_q8::pc,p,sizeof p);
     if (fjord_active) std::memcpy(fjord_pc,p,sizeof p);
     eligible=(p[0]==2048 || p[0]==512) && p[1]==p[0] && p[2]==p[0] &&
              p[3]*p[0]==1048576 && p[4]==1048576 && (p[7]==0 || p[7]==4) &&
              p[8]==8 && (p[9]==1 || p[9]==8) && ((paired || pi_checkpoint_tail) ? p[10]<verify_width && (p[11]==8 || p[11]==256) : !p[10]);
     row_stride=(paired || pi_checkpoint_tail) ? p[11] : 0;
-    if (eligible && recording && paired && verify_width==4 && verify_limit==4 &&
+    if (eligible && recording && paired && (verify_width==4 || (verify_width==8 && !std::getenv("ZEN_TEST_DRIVE_OFF"))) &&
         stages==32 && !p[10] && p[5]==p[0]*p[9] && p[6]==8*p[3])
         drive::cols=p[0];
 }
@@ -811,9 +837,16 @@ static void bind_sets(H cmd,U point,H l,U first,U n,const H *values,U dyn,const 
             return bind(cmd,point,l,first,n,values,dyn,offsets);
         if (!(b.recorded & (1u<<s.side))) ++tail_sides;
     }
-    auto native_sets = tail ? b.bulk : b.native;
-    H loader = tail ? b.checkpoint_load : b.transfer;
+    if(!tail) inline_q8::select(s);
+    auto native_sets = tail ? b.bulk : paired && verify_width==8 ? b.native8 : paired && verify_width==2 && b.transfer2 ? b.native2 : b.native;
+    H loader = tail ? b.checkpoint_load : paired && verify_width==8 ? b.transfer8 : paired && verify_width==2 && b.transfer2 ? b.transfer2 : b.transfer;
     U capacity=capacities[&b-banks];
+    // Bound the loader to this graph's ID view, even if the allocation is padded.
+    const U rows=row_stride ? U(verify_width) : 1u;
+    const Z id_bytes=4ull*((rows-1)*row_stride+8);
+    if (rows>8 || capacity<8*rows || s.r[5].size<id_bytes)
+        return bind(cmd,point,l,first,n,values,dyn,offsets);
+    s.r[5].size=id_bytes;
     if(b.recorded&(1u<<s.side)) return bind(cmd,point,l,0,1,&native_sets[s.side],0,nullptr);
     if(!b.recorded) {
         Range inputs[]={{b.source,0,3*bytes},{b.slots.buf,0,3*capacity*stride},{b.meta.buf,0,13312},s.r[5]};
@@ -822,7 +855,7 @@ static void bind_sets(H cmd,U point,H l,U first,U n,const H *values,U dyn,const 
         issue(dev.vkCmdBindPipeline,cmd,1u,!row_stride ? choose_one : verify_width>2 ? (row_stride==8 ? many8p : many256p) : row_stride==8 ? choose : choose_wide);
         dev.run_dispatch(cmd,1u,1u,1u);
         sync(cmd,2048,2050,64,97);
-        if(paired && verify_width==4 && s.side<2) {
+        if(paired && (verify_width==4 || verify_width==8) && s.side<2) {
             issue(dev.vkCmdBindPipeline,cmd,1u,part[s.side]);
             dev.run_dispatch(cmd,210u,1u,1u);
             sync(cmd,2048,2048,64,32);
@@ -836,7 +869,7 @@ static void bind_sets(H cmd,U point,H l,U first,U n,const H *values,U dyn,const 
             issue(dev.vkCmdDispatchIndirect,cmd,b.meta.buf,Z(27*4));
         }
         issue(dev.vkCmdBindPipeline,cmd,1u,pipeline);
-    } else if(paired && verify_width==4 && s.side<2 && b.recorded<4) {
+    } else if(paired && (verify_width==4 || verify_width==8) && s.side<2 && b.recorded<4) {
         sync(cmd,2048,2048,64,32);
         bind(cmd,1,layout,0,1,&loader,0,nullptr);
         issue(dev.vkCmdBindPipeline,cmd,1u,stream);
@@ -846,7 +879,7 @@ static void bind_sets(H cmd,U point,H l,U first,U n,const H *values,U dyn,const 
     if(s.side==2) sync(cmd,2048,2048,64,32);
     b.recorded|=1u<<s.side;
     s.r[0]={b.slots.buf,s.side*capacity*stride,capacity*stride};
-    s.r[5]={b.meta.buf,3072,4ull*((verify_width-1)*row_stride+8)};
+    s.r[5]={b.meta.buf,3072,id_bytes};
     write_set(native_sets[s.side],6,s.r);
     bind(cmd,1,l,0,1,&native_sets[s.side],0,nullptr);
 }
@@ -871,7 +904,9 @@ static void begin_step(bool one, bool pair) {
     hot::scan=nullptr; hot::copied=0;
     drive::batch=nullptr;
     drive::drop=false;
-    drive::up=drive::down=drive::cols=0;
+    drive::up=drive::down=drive::saved=drive::cols=0;
+    inline_q8::pending=nullptr;
+    inline_q8::hits=inline_q8::expands=inline_q8::glu_hits=0;
     paired=pair;
     active=one;
     for(auto &b:banks) b.recorded=0;
@@ -879,9 +914,12 @@ static void begin_step(bool one, bool pair) {
     pushed=pipeline=nullptr;
 }
 static void end_recording() {
-    if (active && paired && verify_width==4)
-        std::fprintf(stderr,"[drive] gate+up=%u down=%u saved=%u\n",
-                     drive::up,drive::down,3*(drive::up+drive::down));
+    if (active && paired && (verify_width==4 || verify_width==8))
+        std::fprintf(stderr,"[drive] gate+up=%u down=%u saved=%u width=%d\n",
+                     drive::up,drive::down,drive::saved,verify_width);
+    if(active) std::fprintf(stderr,"[inline-q8] projection rows=%u/%u\n",
+                            inline_q8::hits,42u*(paired ? U(verify_width) : 1u));
+    if(inline_q8::precise_gate && active) std::fprintf(stderr,"[expert-glu] %u/14\n",inline_q8::glu_hits);
     hot::report();
     U layers=0;
     for(auto &b:banks) layers+=b.recorded==7;
@@ -934,10 +972,7 @@ static void reset_cache(bool initial=false) {
         std::memset(p,0,13312);
         std::memcpy(p+2880,physical,(capacity+1)*sizeof(U));
         p[35]=capacity;
-        U demand = 8*verify_limit;
-        p[36]=1+std::min(fixed_slots, capacity-demand);
-        // Only the full-width shader consumes this. Pairs use their own kernel.
-        p[38]=verify_limit;
+        p[36]=1+fixed_slots;
         for(U j=0;j<capacity;++j) {
             p[65+prior[i][capacity-1-j]]=j+1;
             p[321+j]=prior[i][capacity-1-j]+1;
@@ -959,13 +994,15 @@ static void discard(Buffer &b) {
     b={};
 }
 static void populate_slots(ggml_backend_dev_t gpu) {
-    constexpr Z reserve=1140ull<<20;
+    const Z reserve=(context_window > 4096 ? 3264ull : 1140ull)<<20;
     constexpr double MiB=1048576.;
     auto available=[&]() -> Z {
         size_t free,total;
         ggml_backend_dev_memory(gpu,&free,&total);
         return free;
     };
+    // set_width can grow after allocation, without a reset.
+    const U min_slots=(wide_verification ? 64u : 32u)+fixed_slots;
     Z sizes[count], pending=0;
     for(U i=0;i<count;++i) {
         capacities[i]=full_capacity[i];
@@ -985,7 +1022,6 @@ static void populate_slots(ggml_backend_dev_t gpu) {
     Z live_bytes = 0;
     auto settle = [&]() {
         Z cap = free + live_bytes;
-        U lo = 32u;
         U plan[count], next = 0;
         Z need = 0;
         for(U i=0;i<count;++i) {
@@ -994,7 +1030,7 @@ static void populate_slots(ggml_backend_dev_t gpu) {
         }
         while(next<sizeof(cuts)/sizeof(*cuts) && (next<80 || need+reserve>cap)) {
             auto i=cuts[next++];
-            if(plan[i]<=lo) continue;
+            if(plan[i]<=min_slots) continue;
             need-=required(plan[i]);
             plan[i]-=8;
             need+=required(plan[i]);
@@ -1023,7 +1059,7 @@ static void populate_slots(ggml_backend_dev_t gpu) {
         Z reclaimed=0;
         while((cursor<80 || pending+reserve+provisional>free+reclaimed) && cursor<sizeof(cuts)/sizeof(*cuts)) {
             U i=cuts[cursor++];
-            if (capacities[i] <= 32u) continue;
+            if (capacities[i] <= min_slots) continue;
             if(banks[i].slots.buf) {
                 discard(banks[i].slots);
                 reclaimed+=sizes[i];
@@ -1092,8 +1128,9 @@ static bool init(ggml_backend_dev_t gpu) {
     for(U j=0;j<4;j++) bs[j]={j,7,1,32};
     desc=make("vkCreateDescriptorSetLayout",SetLayout{{32},0,4,bs});
     layout=make("vkCreatePipelineLayout",Layout{{30},0,1,&desc});
-    U sizes[]={7,138*count};
-    pool=make("vkCreateDescriptorPool",Pool{{33},0,12*count,1,sizes});
+    U sizes[]={7,256*count};
+    pool=make("vkCreateDescriptorPool",Pool{{33},0,24*count,1,sizes});
+    inline_q8::init();
     choose=kernel(route);
     choose_wide=kernel(wide);
     choose_one=kernel(single); many8p=kernel(many8); many256p=kernel(many256);
@@ -1101,6 +1138,14 @@ static bool init(ggml_backend_dev_t gpu) {
     gather_down=kernel(fill_down); stream=kernel(stream_down); part[0]=kernel(part0); part[1]=kernel(part1);
     create_metadata();
     for(auto &b:banks) {
+        if (wide_verification) {
+            b.transfer8=new_set(desc);
+            for(auto &set:b.native8) set=new_set(native_dsl);
+        }
+        if (std::getenv("ZEN_PIN_PAIR")) {
+            b.transfer2=new_set(desc);
+            for(auto &set:b.native2) set=new_set(native_dsl);
+        }
         b.transfer=new_set(desc); b.checkpoint_load=new_set(desc);
         for(auto &set:b.load) set=new_set(native_dsl);
         for(auto &set:b.bulk) set=new_set(native_dsl);
@@ -1135,6 +1180,7 @@ static void release_all() {
     lead::close();
     std::fprintf(stderr,"[checkpoint] banks=%u sides=%u\n",tail_banks,tail_sides);
     for(H p:{choose,choose_wide,choose_one, many8p, many256p,gather,gather_down,stream,part[0],part[1],load_bulk}) call("vkDestroyPipeline",device,p,nullptr);
+    inline_q8::close();
     hot::buffers.clear();
     call("vkDestroyPipeline",device,hot::store,nullptr);
     call("vkDestroyPipelineLayout",device,hot::native,nullptr);

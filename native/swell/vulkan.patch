@@ -431,6 +431,17 @@
          if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||
              ctx->prealloc_y_last_tensor_used != src1 ||
              ctx->prealloc_y_last_k_padded) {
+@@ -10033,5 +10307,9 @@
+     } else if (gqa_ratio > 1) {
+         const uint32_t target_wgs = one_wave ? shader_core_count : shader_core_count * 2;
+-        split_k = std::max(1u, target_wgs / (workgroups_x * workgroups_y * workgroups_z));
++        // Use the one-query reduction order even when the verifier folds
++        // several queries per dispatch. Keep the actual grid unchanged.
++        const bool scalar = dst->op_params[15] == 1 && gqa_ratio == 8 && HSK == 256 && HSV == 256;
++        const uint32_t queries = scalar ? 1u : workgroups_x;
++        split_k = std::max(1u, target_wgs / (queries * workgroups_y * workgroups_z));
+     } else if (gqa_ratio <= 1) {
+         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
 @@ -10319,6 +10593,7 @@
      } else if (split_k > 1) {
          ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);

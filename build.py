@@ -31,6 +31,8 @@ def prepare(src, gen, glslang, profile="cove"):
     subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", NATIVE / "llama.patch"],
                    cwd=gen, env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(gen.parent)), check=True)
     write_header(gen / "kernels.inc")
+    from native import expert
+    expert.write_header(gen / "expert.inc")
     with (gen / "many.inc").open("wb") as out:
         subprocess.run(["node", NATIVE / "shaders.cjs", glslang, gen / "fjord.inc", profile],
                        stdout=out, check=True)

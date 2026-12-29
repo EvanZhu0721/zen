@@ -663,7 +663,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
 #ifdef MUL_MAT_ID
 #define B_IB_CALC                                                                               \
-            const u16vec2 row_idx = row_ids[buf_ib];                                            \
+            const u16vec2 row_idx = row_ids[buf_ib < _ne1 ? buf_ib : 0u];                       \
             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK                        \
                           + (row_idx.x & (p.ne11 - 1u)) * p.stride_b / BK;
 #else
@@ -709,6 +709,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
 
 
+#ifndef FULL_BANK
 layout(binding=5) readonly buffer Resident { A_TYPE_PACKED16 slots[]; };
 layout(binding=6) readonly buffer Meta { uint meta[]; };
 #define block_a_load resident_load
@@ -745,6 +746,8 @@ void block_a_to_shmem(block_a_prefetch q, uint row, uint lane) {
 
 #undef block_a_load
 #undef block_a_to_shmem
+#endif
+
 void main() {
 
 #ifdef MUL_MAT_ID
@@ -780,8 +783,10 @@ void main() {
 #endif
 
 
+#ifndef FULL_BANK
     const uint slot = meta[65u + expert_idx];
     [[dont_flatten]] if (slot == 0u) {
+#endif
     const uint blocks_m = (p.M + BM - 1) / BM;
     const uint ik = gl_WorkGroupID.x / blocks_m;
 
@@ -1084,6 +1089,7 @@ void main() {
         }
     }
 #endif // MUL_MAT_ID
+#ifndef FULL_BANK
     } else {
         const uint physical = meta[2880u + slot];
 #define block_a_load resident_load
@@ -1395,4 +1401,5 @@ void main() {
 #endif // MUL_MAT_ID
 
     }
+#endif
 }

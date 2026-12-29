@@ -1,6 +1,6 @@
 --- a/llama-graph.cpp
 +++ b/llama-graph.cpp
-@@ -1905,18 +1905,86 @@
+@@ -1905,18 +1905,98 @@
      return s;
  }
  
@@ -52,6 +52,18 @@
 +            ggml_prec_set_acc(part, GGML_PREC_BF16);
 +        }
 +        prec_policy.apply(part, w);
++        if (w->type == GGML_TYPE_Q8_0 && std::getenv("ZEN_PIER_DENSE")) {
++            // Stock crops the last FFN to one row. MTP needs all four residuals.
++            // Keep those rows, but use the same unquantized input as the scalar matvec.
++            const auto & last = model.layers[n_layer - 1];
++            const bool tail = n_outputs == 1 && n_tokens == 4 &&
++                (w == last.ffn_gate_inp || w == last.ffn_gate_inp_shexp ||
++                 w == last.ffn_up_shexp || w == last.ffn_down_shexp || w == last.ffn_gate_shexp ||
++                 w == last.hc_ffn_up || w == last.hc_ffn_down_inject);
++            if (tail || (n_tokens == n_outputs && (n_tokens == 2 || n_tokens == 4 || n_tokens == 8))) {
++                ggml_prec_set_src(part, GGML_PREC_F16, 1);
++            }
++        }
 +        return part;
 +    };
 +    ggml_tensor * res;
@@ -116,7 +128,81 @@
  
  #include "ggml.h"
  #include "llama-arch.h"
-@@ -1839,6 +1841,41 @@
+@@ -629,10 +631,57 @@
+     }
+ }
+ 
++
++// Keep optional two- and eight-row graphs apart from the primary four-row scheduler.
++// Its gallocr, splits, hash tables and graph metadata have the same lifetime.
++void pi_drop_wide_plans();
++struct PiWide {
++    llama_context * owner = nullptr;
++    llm_graph_result_ptr result;
++    ggml_backend_sched_ptr exec;
++    llm_graph_result * active = nullptr;
++
++    void clear(llama_context * ctx) {
++        if (owner != ctx) return;
++        ggml_backend_sched_synchronize(exec.get());
++        pi_drop_wide_plans();
++        active = nullptr;
++        exec.reset();
++        result.reset();
++        owner = nullptr;
++    }
++};
++static PiWide pi_eight, pi_two;
++void pi_release_wide(llama_context * ctx) {
++    pi_eight.clear(ctx);
++    pi_two.clear(ctx);
++}
++
++struct PiWideScope {
++    ggml_backend_sched_ptr & exec;
++    llm_graph_result_ptr & result;
++    llm_graph_result * & active;
++    PiWide & pi_wide;
++    bool engaged = false;
++
++    void exchange() {
++        exec.swap(pi_wide.exec);
++        result.swap(pi_wide.result);
++        std::swap(active, pi_wide.active);
++    }
++    ~PiWideScope() {
++        if (!engaged) return;
++        // Finish readbacks before returning the primary scheduler to synchronize().
++        ggml_backend_sched_synchronize(exec.get());
++        exchange();
++    }
++};
++
+ llama_context::~llama_context() {
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
++    pi_release_wide(this);
+     // the MoE cache reads its counters from the devices
+     moe_cache.reset();
+ 
+@@ -808,6 +857,7 @@
+ 
+     gf_res_prev_active = nullptr;
+ 
++    pi_release_wide(this);
+     gf_res_reserve->set_max_nodes(max_nodes);
+     gf_res_reserve->reset();
+     for (auto & res : gf_res_prev) {
+@@ -1056,6 +1106,7 @@
+                 }
+         }
+ 
++        pi_release_wide(this);
+         // reset the previous graph results to make sure that they won't be reused
+         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+         for (auto & res : gf_res_prev) {
+@@ -1839,6 +1890,41 @@
      return res;
  }
  
@@ -158,19 +244,20 @@
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
-@@ -1853,6 +1890,11 @@
+@@ -1853,6 +1939,12 @@
      // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
      const auto gparams = graph_params(res, ubatch, mctx, gtype);
  
 +    extern bool placement_changed;
-+    if (placement_changed) {
++    if (placement_changed && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
++        pi_release_wide(this);
 +        gf_res_prev_active = nullptr;
 +        placement_changed = false;
 +    }
      if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
          //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
  
-@@ -1876,7 +1918,7 @@
+@@ -1876,7 +1968,7 @@
              return nullptr;
          }
  
@@ -179,7 +266,7 @@
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              ret = GGML_STATUS_ALLOC_FAILED;
              return nullptr;
-@@ -1890,7 +1932,17 @@
+@@ -1890,7 +1982,17 @@
          //const auto t_start_us = ggml_time_us();
  
          // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
@@ -198,11 +285,39 @@
  
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
-@@ -2417,7 +2469,25 @@
+@@ -2417,9 +2519,56 @@
  
          ggml_status status;
  
 +
++        extern bool verify_pair, placement_changed;
++        extern int verify_width;
++        if (placement_changed && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
++            pi_release_wide(this);
++            gf_res_prev_active = nullptr;
++            placement_changed = false;
++        }
++        const bool wide = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
++            verify_pair && (verify_width == 8 || (verify_width == 2 && std::getenv("ZEN_PIN_PAIR"))) &&
++            ubatch.n_tokens == unsigned(verify_width) && n_outputs == verify_width &&
++            !std::getenv("ZEN_SINGLE_GRAPH") &&
++            !sched_params_cur.parallel && ggml_backend_sched_get_n_copies(sched.get()) == 1;
++        auto & pi_wide = verify_width == 2 ? pi_two : pi_eight;
++        PiWideScope width_scope{sched, gf_res_prev[1], gf_res_prev_active, pi_wide};
++        if (wide) {
++            if (!pi_wide.exec) {
++                const auto & cfg = sched_params_cur;
++                pi_wide.result = std::make_unique<llm_graph_result>(cfg.max_nodes);
++                pi_wide.exec.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
++                    backend_ptrs.size(), cfg.max_nodes, false, cfg.op_offload));
++                ggml_backend_sched_set_copy_callback(pi_wide.exec.get(), sched_copy_experts, this);
++                ggml_backend_sched_set_realloc_callback(pi_wide.exec.get(), sched_graph_realloc, this);
++                pi_wide.owner = this;
++            }
++            GGML_ASSERT(pi_wide.owner == this);
++            width_scope.exchange();
++            width_scope.engaged = true;
++        }
 +        // Reuse only after the usual can_reuse checks and fresh input writes.
 +        // Each backend uses one monotonically growing scratch buffer in Pi.
 +        PiDraftUse use{-1, sched.get(), gf_res_prev[1], gf_res_prev_active};
@@ -223,8 +338,19 @@
 +        if (pi_prompt_tail) gf_res_prev_active = nullptr;
  
          if (!res) {
++            gf_res_prev_active = nullptr;
              // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
-@@ -3113,7 +3183,7 @@
+             llama_pos pos_min[LLAMA_MAX_SEQ];
+             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+@@ -3062,6 +3211,7 @@
+ 
+     ggml_backend_sched_reset(sched.get());
+ 
++    pi_release_wide(this);
+     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+     for (auto & res : gf_res_prev) {
+         res->reset();
+@@ -3113,7 +3263,7 @@
          } else {
              ggml_backend_sched_split_graph(sched.get(), gf);
          }
@@ -233,7 +359,7 @@
          GGML_ASSERT(!sizes);
          LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
          return nullptr;
-@@ -5253,3 +5323,13 @@
+@@ -5253,3 +5403,13 @@
  llama_context * llama_get_ctx_other(struct llama_context * ctx) {
      return ctx->get_cparams().ctx_other;
  }
@@ -264,8 +390,8 @@
          ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
 -        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
 +        ggml_tensor * s;
-+        if (this->rs_replay && n_pend == 4 && n_rows == 1 && type_s == GGML_TYPE_F32) {
-+            const int64_t prefix = 4 * hparams.ssm_d_inner;
++        if (this->rs_replay && (n_pend == 4 || n_pend == 8) && n_rows == 1 && type_s == GGML_TYPE_F32) {
++            const int64_t prefix = n_pend * hparams.ssm_d_inner;
 +            auto storage = ggml_new_tensor_1d(ctx, type_s, prefix + hparams.n_embd_s());
 +            const auto bytes = ggml_row_size(type_s, hparams.n_embd_s());
 +            s = ggml_view_2d(ctx, storage, hparams.n_embd_s(), 1, bytes, ggml_row_size(type_s, prefix));
@@ -549,13 +675,13 @@
          cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
      } else {
          cur = build_attn(inp,
-@@ -1317,14 +1416,53 @@
+@@ -1317,14 +1416,61 @@
  
      const float eps_norm = hparams.f_norm_rms_eps;
  
 -    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
 -    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
-+    if (n_tokens == 4 && n_outputs == 4) {
++    if ((n_tokens == 4 || n_tokens == 8) && n_outputs == n_tokens) {
 +        auto qk = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, 2*num_k_heads, n_seq_tokens, n_seqs,
 +                q_conv->nb[1], q_conv->nb[2], q_conv->nb[3], 0);
 +        qk = build_gdn_l2_norm(ctx0, qk, eps_norm);
@@ -575,38 +701,46 @@
 -    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
 +    ggml_tensor * output;
 +    auto storage = ssm_states_all->view_src;
-+    if (n_tokens == 4 && n_outputs == 4 && n_seqs == 1 && inp->rs_in_place &&
-+            cparams.rs_replay && cparams.n_rs_seq == 3 && storage && storage->buffer &&
++    const int64_t capacity = cparams.n_rs_seq + 1;
++    if ((n_tokens == 4 || n_tokens == 8) && n_outputs == n_tokens && n_seqs == 1 && inp->rs_in_place &&
++            cparams.rs_replay && n_tokens <= capacity && storage && storage->buffer &&
 +            !ggml_backend_buffer_is_host(storage->buffer)) {
 +        // Single-cell in-place replay needs no gather. The Vulkan scan reads
 +        // and rewrites only its own state column, after replaying rep_n tokens.
-+        auto pk = ggml_reshape_4d(ctx0, mctx_cur->get_spk_l(il), head_k_dim, num_k_heads, 4, 1);
-+        auto pv = ggml_reshape_4d(ctx0, mctx_cur->get_spv_l(il), head_v_dim, num_v_heads, 4, 1);
-+        auto gb = ggml_reshape_4d(ctx0, mctx_cur->get_spgb_l(il), 1, num_v_heads, 8, 1);
++        auto pk = ggml_reshape_4d(ctx0, mctx_cur->get_spk_l(il), head_k_dim, num_k_heads, capacity, 1);
++        auto pv = ggml_reshape_4d(ctx0, mctx_cur->get_spv_l(il), head_v_dim, num_v_heads, capacity, 1);
++        auto gb = ggml_reshape_4d(ctx0, mctx_cur->get_spgb_l(il), 1, num_v_heads, 2*capacity, 1);
 +        auto scan = ggml_gated_delta_net_ext(ctx0, q_conv, k_conv, v_conv, gate, beta,
 +                                             state, pk, pv, gb, inp->rep_n, true);
-+        GGML_ASSERT(ggml_nbytes(scan) == ggml_nbytes(storage));
-+        GGML_ASSERT(ssm_states_all->view_offs == 4*scan->nb[1]);
++        // Right-align the output prefix, leaving the state at one address
++        // even when consecutive verification rounds use different widths.
++        size_t skip = (capacity - n_tokens)*scan->nb[1];
++        GGML_ASSERT(ggml_nbytes(scan) + skip == ggml_nbytes(storage));
++        GGML_ASSERT(ssm_states_all->view_offs == capacity*scan->nb[1]);
 +        scan->buffer = storage->buffer;
-+        scan->data = storage->data;
++        scan->data = static_cast<char *>(storage->data) + skip;
 +        ggml_build_forward_expand(gf, scan);
-+        output = ggml_view_4d(ctx0, scan, head_v_dim, num_v_heads, 4, 1,
-+                              sizeof(float)*head_v_dim, scan->nb[1], scan->nb[1]*4, 0);
++        output = ggml_view_4d(ctx0, scan, head_v_dim, num_v_heads, n_tokens, 1,
++                              sizeof(float)*head_v_dim, scan->nb[1], scan->nb[1]*n_tokens, 0);
 +        cb(output, "attn_output", il);
 +        // The old pending inputs are still needed until the entire scan
 +        // completes. Preserve GGML's read-after-write and write-after-read edges.
 +        auto store = [&](ggml_tensor * src, ggml_tensor * dst) {
 +            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
 +        };
-+        store(k_conv, pk);
-+        store(v_conv, pv);
-+        store(gate, ggml_view_1d(ctx0, gb, 4*num_v_heads, 0));
-+        store(beta, ggml_view_1d(ctx0, gb, 4*num_v_heads, 4*gb->nb[2]));
++        auto pending = [&](ggml_tensor * p) {
++            return capacity == n_tokens ? p :
++                ggml_view_1d(ctx0, p, n_tokens*p->ne[0]*p->ne[1], 0);
++        };
++        store(k_conv, pending(pk));
++        store(v_conv, pending(pv));
++        store(gate, ggml_view_1d(ctx0, gb, n_tokens*num_v_heads, 0));
++        store(beta, ggml_view_1d(ctx0, gb, n_tokens*num_v_heads, capacity*gb->nb[2]));
 +    } else output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
  
      ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
              ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
-@@ -1353,8 +1491,8 @@
+@@ -1353,8 +1499,8 @@
          return cur;
      }
  
@@ -617,7 +751,7 @@
              model.layers[il].ffn_gate_inp,
              model.layers[il].ffn_up_exps,
              model.layers[il].ffn_gate_exps,
-@@ -1365,11 +1503,47 @@
+@@ -1365,11 +1511,47 @@
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
              nullptr, model.layers[il].ffn_gate_up_exps);
@@ -652,7 +786,7 @@
 +        auto g = model.layers[il].ffn_gate_shexp;
 +        auto u = model.layers[il].ffn_up_shexp;
 +        ggml_tensor * ffn_shexp;
-+        if (n_tokens == 4 && n_outputs == 4 && g && g->type == GGML_TYPE_Q8_0 &&
++        if ((n_tokens == 4 || n_tokens == 8) && n_outputs == n_tokens && g && g->type == GGML_TYPE_Q8_0 &&
 +                ggml_are_same_shape(g, u) && u->type == g->type && g->buffer && g->buffer == u->buffer &&
 +                uintptr_t(g->data) + ggml_nbytes(g) == uintptr_t(u->data) &&
 +                !(hparams.swiglu_clamp_shexp[il] > 1e-6f)) {
@@ -666,7 +800,7 @@
              build_ffn(cur,
                  model.layers[il].ffn_up_shexp, NULL,
                  model.layers[il].ffn_gate_shexp, NULL,
-@@ -1491,7 +1665,12 @@
+@@ -1491,7 +1673,12 @@
  
          const bool prefetch = model.can_prefetch.count(ple);
          if (prefetch) {
@@ -680,17 +814,17 @@
          }
      }
  
-@@ -1507,6 +1686,19 @@
+@@ -1507,6 +1694,19 @@
          int64_t              state_cols,
          int64_t              channels,
          int                  il) {
-+    if (n_tokens == 4 && n_outputs == 4 && ubatch.n_seqs == 1 && inp->rs_in_place &&
-+            cparams.rs_replay && cparams.n_rs_seq == 3 && conv_states_all->ne[1] == 1 &&
++    const int64_t capacity = cparams.n_rs_seq + 1;
++    if ((n_tokens == 4 || n_tokens == 8) && n_outputs == n_tokens && ubatch.n_seqs == 1 && inp->rs_in_place &&
++            cparams.rs_replay && n_tokens <= capacity && conv_states_all->ne[1] == 1 &&
 +            conv_states_all->type == GGML_TYPE_F32 && conv_states_all->buffer &&
 +            !ggml_backend_buffer_is_host(conv_states_all->buffer)) {
-+        // Gather the retained window before replacing that same history. All
-+        // four new tokens are pending, so concat already produces the full row.
-+        auto hist = ggml_reshape_3d(ctx0, conv_states_all, channels, state_cols + 4, 1);
++        // Gather the retained window before writing the current pending prefix.
++        auto hist = ggml_reshape_3d(ctx0, conv_states_all, channels, state_cols + capacity, 1);
 +        auto ids = state_cols == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
 +        auto cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, ids), x, 1);
 +        cols->buffer = conv_states_all->buffer;

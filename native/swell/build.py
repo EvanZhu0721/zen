@@ -109,10 +109,12 @@ def _resident(glslc, shaders):
     # Match GGML's unoptimized CM1 module compiled with the same glslc.
     src, original = _split(_compile(glslc, shaders, shaders / "mul_mmq_cm1.comp", Q6))
     dst, direct = _split(_compile(glslc, shaders, HERE / "resident.comp", Q6))
-    pairs = ",\n".join("{" + _array(a) + "," + _array(b) + "}"
-                       for a, b in zip(src, dst, strict=True))
+    flat, full = _split(_compile(glslc, shaders, HERE / "resident.comp", Q6 + " FULL_BANK=1"))
+    pairs = ",\n".join("{" + ",".join(map(_array, headers)) + "}"
+                       for headers in zip(src, dst, flat, strict=True))
     return ("static const U original[] = " + _array(original) + ";\n"
             "static const U direct[] = " + _array(direct) + ";\n"
+            "static const U full_bank[] = " + _array(full) + ";\n"
             "static const Prefix prefixes[] = {\n" + pairs + "\n};\n")
 
 
@@ -121,6 +123,7 @@ def prepare(src, build, glslc):
     for unit in [*HERE.parent.glob("*.hpp"), HERE.parent / "trunk.cpp"]:
         shutil.copyfile(unit, gen / unit.name)
     _apply(gen, "swell.patch")
+    shutil.copyfile(HERE / "prefetch.hpp", gen / "prefetch.hpp")
 
     # Keep GGML's source and CMake build directory separate from the trunk.
     ggml = build / "ggml"

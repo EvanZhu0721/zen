@@ -15,6 +15,7 @@
 #include <optional>
 #include <immintrin.h>
 #include "ggml-cpu.h"
+#include "ggml-cpp.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,8 @@
 extern bool timing_active;
 void reset_costs();
 int verify_width = 2, verify_limit = 2;
+bool wide_verification;
+bool pi_capacity_ok(int);
 bool replay_decode, verify_pair;
 int draft_width;
 ggml_tensor * pi_mtp_state;
@@ -35,6 +38,7 @@ bool placement_changed;
 bool pi_bulk;
 
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 
 namespace aerosnap {
 // Private to the scratch build. KV, indexer, cell position and rs_pend
@@ -93,6 +97,7 @@ void lead_start(int);
 void lead_finish(bool);
 void pi_free_slots();
 void release_replay();
+void pi_release_wide(llama_context *);
 void reserve_nextn(llama_context *);
 ggml_backend_sched_t compute_sched(llama_context *);
 void replace_compute(ggml_backend_sched_t);
@@ -456,6 +461,14 @@ void queue_hidden(ggml_backend_t gpu, ggml_tensor * t) {
     hidden_queued = true;
 }
 
+int context_window = 4096;
+static bool prefill_chunk;
+extern "C" __declspec(dllexport) int configure_context(int n) {
+    if (ctx || (n != 4096 && n != 131072 && n != 262144 && n != 270336)) return 0;
+    context_window = n;
+    return 1;
+}
+
 extern "C" __declspec(dllexport) int init(const char *model, const char *libdir) {
     if (ctx || !model || !libdir) return 1;
     ggml_backend_load_all_from_path(libdir);
@@ -536,11 +549,14 @@ extern "C" __declspec(dllexport) int init(const char *model, const char *libdir)
         m->can_prefetch.insert(ple);
     }
     auto cp = llama_context_default_params();
-    cp.n_ctx = 4096;
+    cp.n_ctx = context_window;
     cp.n_ubatch = 3*prefill_page;
     cp.swa_full = false;
     cp.n_outputs_max = cp.n_outputs_max_per_seq = 9;
-    cp.n_rs_seq = 3;
+    wide_verification = std::getenv("ZEN_VERIFY8") && !std::strcmp(std::getenv("ZEN_VERIFY8"), "1")
+                        && context_window == 4096;
+    cp.n_rs_seq = wide_verification ? 7 : 3;
+    if (context_window > 4096) cp.n_batch = cp.n_ubatch = prefill_page;
     cp.no_perf = false;
     cp.n_threads = cp.n_threads_batch = 12;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -550,7 +566,7 @@ extern "C" __declspec(dllexport) int init(const char *model, const char *libdir)
         llama_model_free(m);
         return 4;
     }
-    if(!llama_n_rs_seq(ctx) || llama_model_n_embd_out(m)!=8192) return 11;
+    if(llama_n_rs_seq(ctx) < cp.n_rs_seq || llama_model_n_embd_out(m)!=8192) return 11;
     llama_set_embeddings_nextn(ctx,true,false);
     auto host = ggml_backend_dev_host_buffer_type(devices[0]);
     pi_read_buffer = ggml_backend_buft_alloc_buffer(host, 2048*sizeof(float));
@@ -663,6 +679,7 @@ void report_reads();
 extern "C" __declspec(dllexport) void close_pool() {
     ahead::close();
     warm::close();
+    pi_release_wide(ctx);
     release_replay();
     aerosnap::close();
     pi_free_slots();
@@ -691,7 +708,9 @@ extern "C" __declspec(dllexport) void close_pool() {
 // One sequence per process. Returned buffers are valid until the next forward.
 namespace prefix { const float * append(const int32_t *, int); }
 extern "C" __declspec(dllexport) const float *forward(const int32_t *ids, int n, bool reset, bool split) {
-    verify_pair=!split && ((!reset && (n==2 || n==verify_limit)) || (reset && n==4 && verify_limit==4));
+    const bool extra = !split && !reset && n == 8;
+    if (extra && (!wide_verification || !pi_capacity_ok(8))) return nullptr;
+    verify_pair=!split && ((!reset && (n==2 || n==verify_limit || extra)) || (reset && n==4 && verify_limit==4));
     verify_width = verify_pair ? n : verify_limit;
     timing_active = !reset;
     if (reset) {
@@ -805,7 +824,7 @@ extern "C" __declspec(dllexport) const float *forward(const int32_t *ids, int n,
         offset+=size_t(count)*8192;
         n -= count;
     }
-    if (!compact_compute && captured) {
+    if (!prefill_chunk && !compact_compute && captured) {
         select_path(true);
         // Reuse the resident prefill workspace across verification rounds.
     }
@@ -853,6 +872,7 @@ float * pi_prime_input(const std::vector<int32_t> & idx, std::vector<float> & pa
 static bool filling_draft;
 bool pi_prompt_tail = false;
 extern "C" __declspec(dllexport) const float *draft(const int32_t *ids,int n,bool reset) {
+    if (!ids || n <= 0) return nullptr;
     verify_pair=false;
     ahead::decode=false;
     if (!filling_draft) ahead::issue(ids[n-1]);
@@ -864,6 +884,7 @@ extern "C" __declspec(dllexport) const float *draft(const int32_t *ids,int n,boo
     int pos=llama_memory_seq_pos_max(mem,0)+1;
     // Keep only the draft inputs backed by verified trunk states.
     int base_pos=llama_memory_seq_pos_max(llama_get_memory(ctx),0)+2-n-int(filling_draft);
+    if (base_pos < 0 || n > context_window - base_pos) return nullptr;
     if (pos>base_pos && !llama_memory_seq_rm(mem,0,base_pos,-1)) return nullptr;
     pos=llama_memory_seq_pos_max(mem,0)+1;
     if(pos!=base_pos) return nullptr;
@@ -929,8 +950,11 @@ extern "C" __declspec(dllexport) unsigned long long free_vram() {
 // Reserve for the whole request. A final pair or a short round must not
 // shrink the graph used to append the next prompt.
 #define PI_VERIFY_LIMIT verify_limit
+extern "C" __declspec(dllexport) int pi_max_verify() {
+    return wide_verification && pi_capacity_ok(8) ? 8 : 4;
+}
 extern "C" __declspec(dllexport) int set_width(int n) {
-    if (n < 2 || n > 8 || int(llama_n_rs_seq(ctx)) < n-1) return 0;
+    if ((n != 2 && n != 4) || int(llama_n_rs_seq(ctx)) < n-1) return 0;
     verify_limit = n;
     return 1;
 }
@@ -938,10 +962,12 @@ extern "C" __declspec(dllexport) int set_width(int n) {
 // Keep the verified trunk and its CPU token history at the same boundary.
 extern "C" __declspec(dllexport) int trim_main(int n) {
     auto mem = llama_get_memory(ctx);
+    if (n < 1 || n >= verify_width || states.size() < size_t(n+2)*8192) return 0;
     int end = int(ahead::history.size())-n;
     if (end < 1 || !llama_memory_seq_rm(mem, 0, end, -1) ||
         llama_memory_seq_pos_max(mem, 0) != end-1) return 0;
     ahead::history.resize(end);
+    states.resize(states.size() - size_t(n)*8192);
     return 1;
 }
 
@@ -962,6 +988,7 @@ extern "C" __declspec(dllexport) const float * bonus(int32_t token) {
 extern "C" __declspec(dllexport) const float * next_draft(int32_t token) {
     auto mem = llama_get_memory(draft_ctx);
     llama_pos pos = llama_memory_seq_pos_max(mem, 0)+1;
+    if (pos >= context_window) return nullptr;
     llama_batch_ext_clear(draft_batch);
     if (llama_batch_ext_add_token(draft_batch, 0, token) != 0 ||
         !llama_batch_ext_set_pos(draft_batch, 0, &pos) ||
@@ -1007,6 +1034,28 @@ bool complete, saved, tool_reply;
 
 int length(llama_context * c) {
     return llama_memory_seq_pos_max(llama_get_memory(c), 0) + 1;
+}
+
+// On gfx1100 even a masked V lane in a partial attention tile can change
+// the reduction. A fork must not depend on the rejected continuation.
+// Single sequence, contiguous FP16 values. At 4K this clears at most 40 MiB.
+static bool clear_value_suffix(llama_context * c, int first) {
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(c));
+    auto * kv = mem ? mem->get_mem_attn() : nullptr;
+    if (!kv || first < 0 || uint32_t(first) > kv->get_size()) return false;
+    const uint32_t size = kv->get_size();
+    if (uint32_t(first) == size) return true;
+    const auto layers = kv->get_layer_ids();
+    ggml_context_ptr meta(ggml_init({(layers.size()+1)*ggml_tensor_overhead(), nullptr, true}));
+    if (!meta) return false;
+    for (auto il : layers) {
+        auto * v = kv->get_v(meta.get(), il, size, {});
+        if (!v->view_src || v->type != GGML_TYPE_F16 || v->ne[2] != size ||
+            v->nb[2] != 2*v->ne[0]*v->ne[1] ||
+            v->view_offs + size*v->nb[2] > ggml_nbytes(v->view_src)) return false;
+        ggml_backend_tensor_memset(v->view_src, 0, v->view_offs + first*v->nb[2], (size-first)*v->nb[2]);
+    }
+    return !layers.empty();
 }
 
 struct Snapshot;
@@ -1184,38 +1233,62 @@ int resume(const int32_t * ids, int n, std::vector<float> & carry) {
 
 extern "C" __declspec(dllexport) const float * pi_forward(const int32_t * ids, int n, bool reset, bool split) {
     using namespace prefix;
+    if (!ctx || !ids || n <= 0 || n > context_window) return nullptr;
     if (!reset) {
         if (!split && n >= 2) ++rounds;
         return forward(ids, n, false, split);
     }
     rounds = 0;
-    if (!enabled) {
-        prompt = n;
-        return forward(ids, n, true, split);
-    }
+
     ahead::drain();
     std::vector<float> carry;
-    reused = resume(ids, n, carry);
+    reused = enabled ? resume(ids, n, carry) : 0;
     complete = saved = false;
+    if (reused && context_window == 4096 && std::getenv("ZEN_PIER_DENSE") &&
+        !clear_value_suffix(ctx, reused)) return nullptr;
     draft_start = reused ? length(draft_ctx) : 0;
     prompt = n;
-    int fresh = n-reused;
-    const int append_limit = width == 4 ? (true ? 47 : 127) : 256;
+    // Run the draft up to each prompt block before reusing its residual buffer.
+    // Its first row needs the previous block's last verified residual.
+    int cursor = reused;
+    if (context_window > 4096) {
+        const int block = int(llama_n_ubatch(ctx));
+        while (n - cursor > block) {
+            prefill_chunk = true;
+            auto current = forward(ids + cursor, block, !cursor, false);
+            prefill_chunk = false;
+            if (!current) return nullptr;
+            if (cursor) states.insert(states.begin()+row, carry.begin(), carry.end());
+            cursor += block;
+            carry.assign(states.end()-row, states.end());
+            filling_draft = true;
+            auto ready = draft(ids + draft_start, cursor - draft_start, !draft_start);
+            filling_draft = false;
+            if (!ready || length(ctx) != cursor || length(draft_ctx) != cursor) return nullptr;
+            draft_start = cursor;
+        }
+    }
+    int fresh = n-cursor;
+    // Keep the final four rows on the same path as a split cold prompt.
+    static const char * tail_mode = std::getenv("ZEN_PREFILL_TAIL");
+    const bool align_tail = split && context_window <= 4096 && tail_mode && !std::strcmp(tail_mode, "1");
+    const int append_limit = width == 4 ? (align_tail ? 4 : 47) : 256;
     const float * result = !fresh ? output :
-        !reused ? forward(ids, n, true, split) :
-        fresh <= append_limit ? append(ids+reused, fresh) :
-        forward(ids+reused, fresh, !reused, split);
+        !cursor ? forward(ids, n, true, split) :
+        cursor == reused && fresh <= append_limit ? append(ids+cursor, fresh) :
+        forward(ids+cursor, fresh, false, true);
     if (!result) return nullptr;
     // draft(false) starts at row 1. Row 0 is needed for its one-token repair.
     if (!carry.empty()) states.insert(states.begin()+row, carry.begin(), carry.end());
     std::copy_n(states.end()-2*row, 2*row, tail);
     if (result != output) std::copy_n(result, 2048, output);
-    saved = main_state.save(ctx);
+    if (length(ctx) != n) return nullptr;
+    saved = enabled && n <= 8192 && main_state.save(ctx);
     if (draft_start < n) {
         filling_draft = true;
         auto ready = draft(ids + draft_start, n - draft_start, !draft_start);
         filling_draft = false;
-        if (!ready) return nullptr;
+        if (!ready || length(draft_ctx) != n) return nullptr;
     }
     draft_start = anchor = n;
     states.assign(tail, tail + 2*row);
@@ -1223,8 +1296,39 @@ extern "C" __declspec(dllexport) const float * pi_forward(const int32_t * ids, i
     return output;
 }
 
+// Optional eager capture after a real prefill. Replay only prompt tokens,
+// restore the same checkpoint used for a repeated request, never touch MTP.
+extern "C" __declspec(dllexport) int pi_warm_verify() {
+    using namespace prefix;
+    const bool pair = std::getenv("ZEN_PIN_PAIR") != nullptr;
+    if (!saved || rounds || prompt < 1 || prompt+(pair ? 28 : 24) > context_window ||
+        pi_max_verify()!=8 || length(ctx)!=prompt || length(draft_ctx)!=prompt) return 0;
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+    const bool clean = idx && idx->get_mem_idx() && idx->get_kpool() && idx->get_kpool_by_order() &&
+                       idx->mem_idx_stale_get() == llama_memory_hybrid_idx::stale_pos_clean();
+    int32_t probe[8];
+    for (int i=0; i<8; ++i) probe[i]=ahead::history[i%prompt];
+    bool ok = true;
+    for (int k : {2, 4, 8, 2, 4, 8}) {
+        if (k == 2 && !pair) continue;
+        if (!forward(probe, k, false, false)) { ok = false; break; }
+    }
+    ahead::drain();
+    if (!main_state.restore(ctx, prompt)) return -1;
+    if (ok && clean) {
+        // This single-sequence snapshot includes the pooled keys in each indexer row.
+        // Rebuild the cell map while restore's stale-from-zero marker is still set.
+        idx->kpool_layout_update();
+        idx->mem_idx_stale_clear();
+    }
+    ahead::history.resize(prompt);
+    states.assign(tail, tail + 2*row);
+    return ok ? 1 : -1;
+}
+
 extern "C" __declspec(dllexport) const float * pi_draft(const int32_t * ids, int n, bool reset) {
     using namespace prefix;
+    if (!ids || n <= 0 || (reset && n <= draft_start)) return nullptr;
     // Rebuild deferred KV in one batch using verified tokens, including
     // corrections. The last sampled token is not yet in the trunk history.
     std::vector<int32_t> deferred;
@@ -1275,6 +1379,7 @@ extern "C" __declspec(dllexport) int pi_hits() {
 extern "C" __declspec(dllexport) const float * pi_direct(const int32_t * ids, int n) {
     using namespace prefix;
     auto mem = llama_get_memory(draft_ctx);
+    if (!ids || n <= 0 || anchor < 0 || size_t(anchor) > ahead::history.size()) return nullptr;
     if (length(draft_ctx) > anchor && !llama_memory_seq_rm(mem, 0, anchor, -1)) return nullptr;
     if (length(draft_ctx) != anchor) return nullptr;
     // Row zero is the one-token repair input. Row one supplies token anchor.

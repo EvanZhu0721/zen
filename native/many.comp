@@ -12,12 +12,14 @@ shared uint priority[192], heat[256];
 
 void main() {
     uint lane = gl_LocalInvocationIndex;
-    uint end = s[35], first = s[36], count = 8u*s[38];
+    // The descriptor ends after the last top-eight, including inter-row gaps.
+    uint rows = 1u + (uint(id.length()) - 8u) / STRIDE;
+    uint end = s[35], first = s[36], count = 8u*rows;
     uint off = (lane/8u)*STRIDE+lane%8u;
     uint e = 0, slot = 0;
     if (lane < count) {
         e = id[off];
-        slot = s[65+e];
+        slot = e < 256u ? s[65+e] : 0u;
         request[lane] = e;
     }
     if (lane == 0) {
@@ -38,7 +40,7 @@ void main() {
     memoryBarrierBuffer();
     barrier();
 
-    if (lane < count) {
+    if (lane < count && e < 256u) {
         if (slot != 0) atomicExchange(age[slot], step);
         else atomicOr(pending[lane/32], 1u << (lane%32));
 #ifdef RECENT
@@ -53,6 +55,7 @@ void main() {
         s[3072+j] = (heat[j] & 0x7fffffffu) + (heat[j] >> 31)*512u;
     for (uint j=lane+1; j<=end; j+=64)
         priority[j] = age[j]*64u + (heat[s[320+j]-1u] & 0x7fffffffu);
+    memoryBarrierBuffer();
     barrier();
 #endif
     // Visit only absent IDs, preserving the original row and cursor order.
@@ -75,7 +78,7 @@ void main() {
                     if (k>=cap) k-=cap;
                     uint candidate = first+k;
 #ifdef RECENT
-                    if (age[candidate] != step && priority[candidate] < oldest) {
+                    if (age[candidate] != step && (victim == 0 || priority[candidate] < oldest)) {
                         oldest = priority[candidate];
 #else
                     if (age[candidate] < oldest) {
@@ -110,5 +113,5 @@ void main() {
     }
     for (uint j=lane+1; j<=end; j+=64)
         if (age[j] == step) s[512+j] = step;
-    if (lane < count) s[768+off] = s[2880+(slot != 0 ? slot : assigned[e])];
+    if (lane < count) s[768+off] = e < 256u ? s[2880+(slot != 0 ? slot : assigned[e])] : s[2880];
 }
